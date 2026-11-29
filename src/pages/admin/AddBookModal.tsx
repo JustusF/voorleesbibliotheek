@@ -2,8 +2,8 @@ import { useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Button, useToast } from '../../components/ui'
 import {
-  addBook,
-  addChapters,
+  addBookAsync,
+  addChapterAsync,
 } from '../../lib/storage'
 import type { Book } from '../../types'
 
@@ -185,16 +185,21 @@ export function AddBookModal({ isOpen, onClose, onBookAdded }: AddBookModalProps
   const [newChaptersText, setNewChaptersText] = useState('')
   const [isSearchingChapters, setIsSearchingChapters] = useState(false)
   const [isSearchingCover, setIsSearchingCover] = useState(false)
+  const [isSaving, setIsSaving] = useState(false)
+  const [savedBook, setSavedBook] = useState<Book | null>(null)
+  const [savedChapterIndexes, setSavedChapterIndexes] = useState<number[]>([])
 
   const resetForm = () => {
     setNewBookTitle('')
     setNewBookAuthor('')
     setNewBookCover(null)
     setNewChaptersText('')
+    setSavedBook(null)
+    setSavedChapterIndexes([])
   }
 
   const handleClose = () => {
-    resetForm()
+    if (!savedBook) resetForm()
     onClose()
   }
 
@@ -302,23 +307,45 @@ export function AddBookModal({ isOpen, onClose, onBookAdded }: AddBookModalProps
     setIsSearchingCover(false)
   }
 
-  const handleAddBook = () => {
-    if (!newBookTitle.trim()) return
+  const handleAddBook = async () => {
+    if (!newBookTitle.trim() || isSaving) return
 
     const chaptersArray = parseChaptersText(newChaptersText)
+    const completedChapterIndexes = new Set(savedChapterIndexes)
+    let persistedBook = savedBook
 
-    const book: Book = addBook(
-      newBookTitle.trim(),
-      newBookAuthor.trim() || undefined,
-      newBookCover || undefined
-    )
-    if (chaptersArray.length > 0) {
-      addChapters(book.id, chaptersArray)
+    setIsSaving(true)
+    try {
+      const book = persistedBook ?? await addBookAsync(
+        newBookTitle.trim(),
+        newBookAuthor.trim() || undefined,
+        newBookCover || undefined
+      )
+      persistedBook = book
+      setSavedBook(book)
+
+      for (const [index, chapterTitle] of chaptersArray.entries()) {
+        if (completedChapterIndexes.has(index)) continue
+        await addChapterAsync(book.id, index + 1, chapterTitle)
+        completedChapterIndexes.add(index)
+        setSavedChapterIndexes([...completedChapterIndexes])
+      }
+
+      resetForm()
+      onBookAdded()
+      onClose()
+    } catch (error) {
+      console.error('Error saving book:', error)
+      showToast(
+        persistedBook || completedChapterIndexes.size > 0
+          ? 'Het boek is bewaard, maar niet alle hoofdstukken lukten. Probeer opnieuw.'
+          : 'Boek opslaan mislukt. Probeer opnieuw.',
+        'error',
+        5000
+      )
+    } finally {
+      setIsSaving(false)
     }
-
-    resetForm()
-    onBookAdded()
-    onClose()
   }
 
   return (
@@ -340,7 +367,7 @@ export function AddBookModal({ isOpen, onClose, onBookAdded }: AddBookModalProps
           >
             <h2 className="font-display text-2xl text-cocoa mb-6">Nieuw boek toevoegen</h2>
 
-            <div className="space-y-4">
+            <fieldset disabled={isSaving || Boolean(savedBook)} className="space-y-4">
               <div>
                 <label className="block text-sm font-medium text-cocoa mb-2">
                   Titel van het boek
@@ -463,14 +490,14 @@ export function AddBookModal({ isOpen, onClose, onBookAdded }: AddBookModalProps
                   Tip: Kopieer de inhoudsopgave van het boek, of klik op "Zoek online"
                 </p>
               </div>
-            </div>
+            </fieldset>
 
             <div className="flex gap-3 mt-6">
-              <Button variant="ghost" onClick={handleClose} className="flex-1">
+              <Button variant="ghost" onClick={handleClose} disabled={isSaving} className="flex-1">
                 Annuleren
               </Button>
-              <Button variant="primary" onClick={handleAddBook} className="flex-1">
-                Toevoegen
+              <Button variant="primary" onClick={handleAddBook} disabled={isSaving} className="flex-1">
+                {isSaving ? 'Opslaan...' : savedBook ? 'Opnieuw proberen' : 'Toevoegen'}
               </Button>
             </div>
           </motion.div>

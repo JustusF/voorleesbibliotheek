@@ -1,4 +1,3 @@
-/* eslint-disable react-hooks/set-state-in-effect */
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { Button } from './ui'
@@ -22,6 +21,7 @@ interface AudioPlayerProps {
   onPrevious?: () => void
   onChapterSelect?: (chapter: Chapter) => void
   onRecordingSelect?: (recording: Recording, reader: User) => void
+  onRefreshRecordings?: () => Promise<boolean>
   availableRecordings?: Array<{ recording: Recording; reader: User }>
 }
 
@@ -39,6 +39,7 @@ export function AudioPlayer({
   onPrevious,
   onChapterSelect,
   onRecordingSelect,
+  onRefreshRecordings,
   availableRecordings,
 }: AudioPlayerProps) {
   const audioRef = useRef<HTMLAudioElement>(null)
@@ -48,6 +49,7 @@ export function AudioPlayer({
   const [hasError, setHasError] = useState(false)
   const [autoplayBlocked, setAutoplayBlocked] = useState(false)
   const triedMimeFallback = useRef(false)
+  const fallbackRequestRef = useRef<AbortController | null>(null)
   const fallbackObjectUrl = useRef<string | null>(null)
   const currentTimeRef = useRef(0)
   const [displayTime, setDisplayTime] = useState(0)
@@ -55,9 +57,14 @@ export function AudioPlayer({
   const [showChapterList, setShowChapterList] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const lastSaveRef = useRef(0)
+  const lastSavedProgressRef = useRef<string | null>(null)
   const lastDisplayUpdateRef = useRef(0)
   const previousRecordingIdRef = useRef(recording.id)
+  const previousAudioUrlRef = useRef(recording.audio_url)
   const wasPlayingRef = useRef(false)
+  // Changing the source and immediately calling play() is racy on mobile
+  // browsers. Keep the intent until the new source emits canplay.
+  const playAfterLoadRef = useRef(false)
   const progressBarRef = useRef<HTMLDivElement>(null)
 
   // Playback speed - persist in localStorage
@@ -77,6 +84,8 @@ export function AudioPlayer({
 
   // Auto-play next chapter countdown
   const [autoPlayCountdown, setAutoPlayCountdown] = useState<number | null>(null)
+  const [isRefreshingRecordings, setIsRefreshingRecordings] = useState(false)
+  const [refreshMessage, setRefreshMessage] = useState<string | null>(null)
   const autoPlayTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const pendingNextRef = useRef<(() => void) | null>(null)
 
@@ -99,10 +108,13 @@ export function AudioPlayer({
   // also runs as cleanup when the chapter changes, and by then the element
   // already holds the next recording at 0:00. Reading the element reset the
   // chapter that was just finished to "not started".
-  const saveProgress = useCallback(() => {
-    if (duration > 0 && Number.isFinite(duration) && currentTimeRef.current > 0) {
-      saveChapterProgress(chapter.id, recording.id, currentTimeRef.current, duration)
-    }
+  const saveProgress = useCallback((position = currentTimeRef.current, total = duration) => {
+    if (total <= 0 || !Number.isFinite(total) || position <= 0) return
+    const snapshot = `${chapter.id}/${recording.id}/${position}/${total}`
+    if (lastSavedProgressRef.current === snapshot) return
+
+    lastSavedProgressRef.current = snapshot
+    saveChapterProgress(chapter.id, recording.id, position, total)
   }, [chapter.id, recording.id, duration])
 
   // Persist playback speed and chime preference
@@ -121,6 +133,7 @@ export function AudioPlayer({
       autoPlayTimerRef.current = null
     }
     pendingNextRef.current = null
+    playAfterLoadRef.current = false
     setAutoPlayCountdown(null)
   }, [])
 
@@ -129,18 +142,16 @@ export function AudioPlayer({
     cancelAutoPlay()
     pendingNextRef.current = onNextFn
     setAutoPlayCountdown(5)
+    let secondsLeft = 5
     autoPlayTimerRef.current = setInterval(() => {
-      setAutoPlayCountdown(prev => {
-        if (prev === null || prev <= 1) {
-          if (autoPlayTimerRef.current) clearInterval(autoPlayTimerRef.current)
-          autoPlayTimerRef.current = null
-          // Trigger next chapter
-          pendingNextRef.current?.()
-          pendingNextRef.current = null
-          return null
-        }
-        return prev - 1
-      })
+      secondsLeft--
+      if (secondsLeft > 0) {
+        setAutoPlayCountdown(secondsLeft)
+        return
+      }
+      const next = pendingNextRef.current
+      cancelAutoPlay()
+      next?.()
     }, 1000)
   }, [cancelAutoPlay])
 
@@ -206,32 +217,46 @@ export function AudioPlayer({
 
   // Auto-play when recording changes (gesture-aware for iOS)
   useEffect(() => {
-    if (previousRecordingIdRef.current !== recording.id) {
-      if (wasPlayingRef.current && audioRef.current) {
-        setIsLoading(true)
-        setAutoplayBlocked(false)
-        audioRef.current.play().then(() => {
-          setIsPlaying(true)
-          setAutoplayBlocked(false)
-        }).catch(() => {
-          // iOS Safari blocks autoplay without user gesture
-          setIsPlaying(false)
-          setAutoplayBlocked(true)
-        })
-      }
+    const hasNewSource = previousRecordingIdRef.current !== recording.id
+      || previousAudioUrlRef.current !== recording.audio_url
+    if (hasNewSource) {
+      cancelAutoPlay()
+      playAfterLoadRef.current = wasPlayingRef.current
+      setIsPlaying(false)
+      setIsLoading(true)
+      setIsBuffering(false)
+      setHasError(false)
+      setRefreshMessage(null)
+      setAutoplayBlocked(false)
       previousRecordingIdRef.current = recording.id
+      previousAudioUrlRef.current = recording.audio_url
       wasPlayingRef.current = false
       lastSaveRef.current = 0
       currentTimeRef.current = 0
       setDisplayTime(0)
       setDuration(recording.duration_seconds || 0)
       triedMimeFallback.current = false
-      if (fallbackObjectUrl.current) {
-        URL.revokeObjectURL(fallbackObjectUrl.current)
-        fallbackObjectUrl.current = null
-      }
     }
-  }, [recording.id, recording.duration_seconds])
+  }, [recording.id, recording.audio_url, recording.duration_seconds, cancelAutoPlay])
+
+  useEffect(() => {
+    return () => {
+      fallbackRequestRef.current?.abort()
+      fallbackRequestRef.current = null
+      if (fallbackObjectUrl.current) URL.revokeObjectURL(fallbackObjectUrl.current)
+      fallbackObjectUrl.current = null
+    }
+  }, [recording.id, recording.audio_url])
+
+  useEffect(() => {
+    if (!isLoading) return
+    const timeout = setTimeout(() => {
+      fallbackRequestRef.current?.abort()
+      setIsLoading(false)
+      setHasError(true)
+    }, 20_000)
+    return () => clearTimeout(timeout)
+  }, [isLoading, recording.id, recording.audio_url])
 
   // Load saved progress on mount
   useEffect(() => {
@@ -324,6 +349,19 @@ export function AudioPlayer({
       const next = knownDuration()
       if (next > 0) setDuration(next)
     }
+    const playWhenReady = () => {
+      if (!playAfterLoadRef.current) return
+      playAfterLoadRef.current = false
+      audio.play().then(() => {
+        setIsPlaying(true)
+        setAutoplayBlocked(false)
+      }).catch(error => {
+        setIsPlaying(false)
+        if (error instanceof DOMException && error.name === 'NotAllowedError') {
+          setAutoplayBlocked(true)
+        }
+      })
+    }
     const handleLoadedMetadata = () => {
       setDuration(knownDuration())
       setIsLoading(false)
@@ -335,12 +373,16 @@ export function AudioPlayer({
         currentTimeRef.current = savedProgress.currentTime
         setDisplayTime(savedProgress.currentTime)
       }
+      playWhenReady()
     }
     const handleEnded = () => {
+      // The player was running until this exact event. Preserve that while
+      // React swaps sources, otherwise the next chapter remains paused.
+      wasPlayingRef.current = true
       setIsPlaying(false)
       const total = Math.max(knownDuration(), audio.currentTime, 1)
       currentTimeRef.current = total
-      saveChapterProgress(chapter.id, recording.id, total, total)
+      saveProgress(total, total)
       // If sleep timer is "end of chapter", don't auto-play next
       if (sleepTimer === 'end_of_chapter') {
         setSleepTimer(null)
@@ -357,34 +399,46 @@ export function AudioPlayer({
     const handleCanPlay = () => {
       setIsBuffering(false)
       setIsLoading(false)
+      playWhenReady()
     }
     const handleError = async () => {
-      // Fallback: if audio fails (e.g. mp4 bytes served as audio/webm),
-      // fetch the file, detect real type from magic bytes, and retry with correct MIME
-      if (!triedMimeFallback.current && audio) {
+      setIsPlaying(false)
+      triedMimeFallback.current ||= Boolean(fallbackObjectUrl.current)
+      if (!triedMimeFallback.current && [3, 4].includes(audio.error?.code ?? 0)) {
         triedMimeFallback.current = true
+        const request = new AbortController()
+        fallbackRequestRef.current = request
         try {
-          const response = await fetch(recording.audio_url)
-          const blob = await response.blob()
-          const header = await blob.slice(0, 12).arrayBuffer()
-          const view = new Uint8Array(header)
-          // MP4 files have 'ftyp' at byte offset 4-7
-          const isMp4 = view[4] === 0x66 && view[5] === 0x74 && view[6] === 0x79 && view[7] === 0x70
-          if (isMp4) {
-            const correctedBlob = new Blob([blob], { type: 'audio/mp4' })
-            if (fallbackObjectUrl.current) URL.revokeObjectURL(fallbackObjectUrl.current)
-            fallbackObjectUrl.current = URL.createObjectURL(correctedBlob)
-            audio.src = fallbackObjectUrl.current
-            audio.load()
-            return // Don't set hasError — give it another chance
+          const response = await fetch(recording.audio_url, {
+            headers: { Range: 'bytes=0-11' }, signal: request.signal, cache: 'no-store',
+          })
+          if (!response.ok || response.status !== 206) {
+            await response.body?.cancel()
+          } else {
+            const bytes = new Uint8Array(await response.arrayBuffer())
+            const isMp4 = bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
+            if (isMp4) {
+              const file = await fetch(recording.audio_url, { signal: request.signal })
+              if (file.ok) {
+                const blob = await file.blob()
+                if (request.signal.aborted) return
+                fallbackObjectUrl.current = URL.createObjectURL(blob.slice(0, blob.size, 'audio/mp4'))
+                audio.src = fallbackObjectUrl.current
+                audio.load()
+                return
+              }
+            }
           }
-        } catch (e) {
-          console.error('[AudioPlayer] MIME fallback failed:', e)
+        } catch (error) {
+          if (!request.signal.aborted) console.warn('Audioformaat controleren mislukt:', error)
+        } finally {
+          if (fallbackRequestRef.current === request) fallbackRequestRef.current = null
         }
+        if (request.signal.aborted) return
       }
       setHasError(true)
       setIsLoading(false)
-      setIsPlaying(false)
+      setIsBuffering(false)
     }
 
     audio.addEventListener('timeupdate', handleTimeUpdate)
@@ -404,10 +458,6 @@ export function AudioPlayer({
       audio.removeEventListener('waiting', handleWaiting)
       audio.removeEventListener('canplay', handleCanPlay)
       audio.removeEventListener('error', handleError)
-      if (fallbackObjectUrl.current) {
-        URL.revokeObjectURL(fallbackObjectUrl.current)
-        fallbackObjectUrl.current = null
-      }
     }
   }, [
     chapter.id,
@@ -425,8 +475,11 @@ export function AudioPlayer({
 
   const togglePlay = () => {
     if (!audioRef.current || hasError) return
+    cancelAutoPlay()
     if (isPlaying) {
+      wasPlayingRef.current = false
       audioRef.current.pause()
+      saveProgress(audioRef.current.currentTime)
       setIsPlaying(false)
     } else {
       setAutoplayBlocked(false)
@@ -440,9 +493,30 @@ export function AudioPlayer({
 
   const retryLoad = () => {
     if (!audioRef.current) return
+    fallbackRequestRef.current?.abort()
+    if (fallbackObjectUrl.current) {
+      URL.revokeObjectURL(fallbackObjectUrl.current)
+      fallbackObjectUrl.current = null
+    }
+    triedMimeFallback.current = false
     setHasError(false)
+    setRefreshMessage(null)
     setIsLoading(true)
+    audioRef.current.src = recording.audio_url
     audioRef.current.load()
+  }
+
+  const refreshRecordings = async () => {
+    if (!onRefreshRecordings) return
+    setIsRefreshingRecordings(true)
+    setRefreshMessage(null)
+    try {
+      if (!(await onRefreshRecordings())) setRefreshMessage('Er staat geen nieuwere opname klaar.')
+    } catch {
+      setRefreshMessage('Kon de opnames niet verversen. Probeer het zo nog eens.')
+    } finally {
+      setIsRefreshingRecordings(false)
+    }
   }
 
   const seekTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -487,6 +561,7 @@ export function AudioPlayer({
   return (
     <AnimatePresence>
       <motion.div
+        data-audio-player
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
@@ -500,7 +575,12 @@ export function AudioPlayer({
           onClick={(e) => e.stopPropagation()}
           className="bg-white rounded-t-[32px] sm:rounded-[32px] shadow-floating p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:p-8 w-full sm:max-w-md relative max-h-[95dvh] sm:max-h-none overflow-y-auto"
         >
-          <audio ref={audioRef} src={recording.audio_url} preload="metadata" />
+          <audio
+            ref={audioRef}
+            crossOrigin={/^https:\/\/[^/]+\.supabase\.co\//i.test(recording.audio_url) ? 'anonymous' : undefined}
+            src={recording.audio_url}
+            preload="metadata"
+          />
 
           {/* Top buttons row */}
           <div className="flex justify-between mb-4 sm:absolute sm:top-4 sm:left-4 sm:right-4 sm:mb-0">
@@ -545,40 +625,6 @@ export function AudioPlayer({
             </div>
           </div>
 
-          {/* Loading overlay */}
-          {isLoading && (
-            <div className="absolute inset-0 bg-white/80 rounded-t-[32px] sm:rounded-[32px] flex items-center justify-center z-10">
-              <div className="flex flex-col items-center gap-3">
-                <motion.div
-                  animate={{ rotate: 360 }}
-                  transition={{ duration: 1, repeat: Infinity, ease: 'linear' }}
-                  className="w-12 h-12 border-4 border-sky border-t-transparent rounded-full"
-                />
-                <p className="text-cocoa-light">Audio laden...</p>
-              </div>
-            </div>
-          )}
-
-          {/* Error state */}
-          {hasError && (
-            <div className="absolute inset-0 bg-white/95 rounded-t-[32px] sm:rounded-[32px] flex items-center justify-center z-10">
-              <div className="flex flex-col items-center gap-4 text-center p-6">
-                <div className="w-16 h-16 rounded-full bg-sunset/20 flex items-center justify-center">
-                  <svg className="w-8 h-8 text-sunset" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                  </svg>
-                </div>
-                <div>
-                  <h3 className="font-display text-xl text-cocoa mb-1">Kon audio niet laden</h3>
-                  <p className="text-cocoa-light text-sm">Controleer je internetverbinding en probeer opnieuw</p>
-                </div>
-                <Button variant="primary" onClick={retryLoad}>
-                  Opnieuw proberen
-                </Button>
-              </div>
-            </div>
-          )}
-
           {/* Book cover */}
           <div className="flex justify-center mb-4 sm:mb-6 mt-2 sm:mt-8">
             <motion.div
@@ -608,7 +654,7 @@ export function AudioPlayer({
               Voorgelezen door <span className="font-semibold">{reader.name}</span>
             </p>
 
-            {/* Reader selection - show when multiple recordings exist */}
+            {/* Reader selection */}
             {availableRecordings && availableRecordings.length > 1 && (
               <div className="flex items-center justify-center gap-2 mt-2">
                 {availableRecordings.map(({ recording: rec, reader: r }) => (
@@ -630,6 +676,24 @@ export function AudioPlayer({
               </div>
             )}
           </div>
+
+          {isLoading && <p className="mb-4 text-center text-sm text-cocoa-light" role="status">Audio laden…</p>}
+          {hasError && (
+            <div className="mb-4 rounded-2xl border border-sunset/50 bg-sunset/10 p-4">
+              <div role="alert">
+                <h3 className="font-display text-lg text-cocoa">Kon audio niet laden</h3>
+                {refreshMessage && <p className="mt-1 text-sm text-cocoa-light">{refreshMessage}</p>}
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <Button variant="primary" size="sm" onClick={retryLoad} className="min-h-11">Opnieuw proberen</Button>
+                {onRefreshRecordings && (
+                  <Button variant="secondary" size="sm" onClick={() => void refreshRecordings()} disabled={isRefreshingRecordings} className="min-h-11">
+                    {isRefreshingRecordings ? 'Bezig met verversen…' : 'Opname verversen'}
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Sleep timer indicator */}
           {sleepTimer !== null && (

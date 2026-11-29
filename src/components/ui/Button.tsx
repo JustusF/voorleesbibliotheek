@@ -35,8 +35,7 @@ const variantStyles: Record<ButtonVariant, string> = {
     border-2 border-sky/30
   `,
   record: `
-    bg-gradient-to-br from-sunset via-sunset to-sunset-light text-white
-    hover:from-sunset-light hover:via-sunset hover:to-sunset
+    bg-sunset-light text-ink hover:brightness-95
     shadow-lifted hover:shadow-floating
     border-2 border-sunset-light/30
   `,

@@ -101,6 +101,7 @@ function initWizard(search: string): WizardState {
 export function ReadPage() {
   const navigate = useNavigate()
   const location = useLocation()
+  const pageTitleRef = useRef<HTMLHeadingElement>(null)
   const [wizard, dispatch] = useReducer(wizardReducer, location.search, initWizard)
   const { step, selectedReader, selectedBook, currentChapter, recordMode, bookMode } = wizard
 
@@ -160,6 +161,16 @@ export function ReadPage() {
   // A recording that was cut off (tab closed, phone locked) and can be finished
   const [interrupted, setInterrupted] = useState<{ book: Book; chapter: Chapter; seconds: number } | null>(null)
   const [recoverOnMount, setRecoverOnMount] = useState(false)
+
+  // Each wizard screen starts at its heading. Without this, choosing a book
+  // from the bottom of a long list can leave the next screen blank in view.
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
+      pageTitleRef.current?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [step, bookMode, recordMode])
 
   useEffect(() => {
     setBooks(getBooks())
@@ -622,7 +633,7 @@ export function ReadPage() {
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
           </svg>
         </Button>
-        <h1 className="font-display text-3xl md:text-4xl text-cocoa">
+        <h1 ref={pageTitleRef} tabIndex={-1} className="font-display text-3xl md:text-4xl text-cocoa focus:outline-none">
           {step === 'reader' && 'Wie ben jij?'}
           {step === 'book' && 'Welk boek ga je voorlezen?'}
           {step === 'chapter' && 'Welk hoofdstuk?'}

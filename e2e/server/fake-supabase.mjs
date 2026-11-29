@@ -217,14 +217,15 @@ export function createFakeSupabase({ audioDir } = {}) {
     return [SCHEMA[table].pk, ...(SCHEMA[table].unique ?? [])]
   }
 
-  function insertRows(table, rows, { upsert, onConflict }) {
+  function insertRows(table, rows, { upsert, ignoreDuplicates, onConflict }) {
     const result = []
     for (const raw of rows) {
       const row = coerce(table, raw, { partial: false })
       checkRow(table, row)
       const conflictCols = onConflict ? onConflict.split(',').map((s) => s.trim()) : SCHEMA[table].pk
-      const target = upsert ? findConflict(table, row, conflictCols) : null
+      const target = upsert || ignoreDuplicates ? findConflict(table, row, conflictCols) : null
       if (target) {
+        if (ignoreDuplicates) continue
         const patch = coerce(table, raw, { partial: true })
         const next = { ...target, ...patch }
         for (const cols of uniqueSets(table)) {
@@ -375,7 +376,8 @@ export function createFakeSupabase({ audioDir } = {}) {
       const body = JSON.parse((await readBody(req)).toString('utf8') || 'null')
       const rows = Array.isArray(body) ? body : [body]
       const upsert = prefer.includes('resolution=merge-duplicates')
-      const inserted = insertRows(table, rows, { upsert, onConflict: url.searchParams.get('on_conflict') })
+      const ignoreDuplicates = prefer.includes('resolution=ignore-duplicates')
+      const inserted = insertRows(table, rows, { upsert, ignoreDuplicates, onConflict: url.searchParams.get('on_conflict') })
       return respond(inserted, 201)
     }
 

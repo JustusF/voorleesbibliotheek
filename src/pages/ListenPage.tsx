@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { BookCover, Avatar, CloudDecoration, Button, Card, Icon } from '../components/ui'
 import { AudioPlayer } from '../components/AudioPlayer'
-import { getBooks, getUsers, addUser, getBookWithChapters, getChapterWithRecordings, getChapterProgress, getProgress, getRecordings, getChapters, getBooksAsync, getUsersAsync, setActiveListener, getActiveListener, migrateGlobalProgress } from '../lib/storage'
+import { getBooks, getUsers, addUser, getBookWithChapters, getChapterWithRecordings, getChapterProgress, getProgress, getRecordings, getChapters, getBooksAsync, getUsersAsync, setActiveListener, getActiveListener, migrateGlobalProgress, refreshChapterRecordings } from '../lib/storage'
 import type { ChapterProgress } from '../lib/storage'
 import { useRealtimeSync } from '../hooks/useRealtimeSync'
 import { chapterIdFromSearch, resolvePlayableChapter } from '../lib/resume'
@@ -258,6 +258,22 @@ export function ListenPage() {
       reader,
     }))
   }
+
+  const handleRefreshChapterRecordings = useCallback(async () => {
+    if (!selected.chapter) return false
+
+    const recordings = await refreshChapterRecordings(selected.chapter.id)
+    const refreshedRecording = recordings.find(item => item.id === selected.recording?.id) ?? recordings[0]
+    if (!refreshedRecording) return false
+
+    const refreshedReader = users.find(user => user.id === refreshedRecording.reader_id)
+    if (!refreshedReader) return false
+
+    setSelected(current => current.chapter?.id === selected.chapter?.id && current.recording === selected.recording
+      ? { ...current, recording: refreshedRecording, reader: refreshedReader }
+      : current)
+    return refreshedRecording.id !== selected.recording?.id || refreshedRecording.audio_url !== selected.recording?.audio_url
+  }, [selected.chapter, selected.recording, users])
 
   const handleContinueListening = (item: typeof continueListening[0]) => {
     setSelected({
@@ -1047,6 +1063,7 @@ export function ListenPage() {
             onChapterSelect={handleChapterSelect}
             availableRecordings={availableRecordings}
             onRecordingSelect={handleRecordingSelect}
+            onRefreshRecordings={handleRefreshChapterRecordings}
           />
         )
       })()}

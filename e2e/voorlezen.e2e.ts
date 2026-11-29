@@ -123,6 +123,19 @@ test('langere opname in meerdere stukken komt compleet aan', async ({ page }) =>
   expect(Math.abs(Number(row.duration_seconds) - stats.seconds)).toBeLessThanOrEqual(1.5)
 })
 
+test('een opgeslagen opname komt niet terug als onderbroken opname', async ({ page }) => {
+  await openChapterToRecord(page, ids.tantanne, /Hoofdstuk 3 voorlezen/)
+  // Na tien seconden bestaat er zeker al een IndexedDB-back-upchunk. De
+  // laatste chunk en het opruimen daarvan mogen niet langs elkaar heen lopen.
+  await record(page, 12)
+  await page.getByRole('button', { name: 'Opslaan' }).click()
+  await expect(page.getByRole('heading', { name: 'Bedankt Tantanne!' })).toBeVisible({ timeout: 20_000 })
+
+  await page.goto(`/voorlezen?wie=${ids.tantanne}`)
+  await expect(page.getByRole('heading', { name: 'Welk hoofdstuk?' })).toBeVisible()
+  await expect(page.getByText('Je vorige opname is niet opgeslagen')).toHaveCount(0)
+})
+
 test('upload mislukt: de voorlezer ziet het, houdt de opname en kan opnieuw opslaan', async ({ page }) => {
   await backend.rules([{ match: 'storage:upload', status: 500, times: 2 }])
   await openChapterToRecord(page, ids.tantanne, /Hoofdstuk 3 voorlezen/)

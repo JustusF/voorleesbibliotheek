@@ -19,6 +19,7 @@ import {
   subscribeToRecordings,
   subscribeToProgress,
   syncFromSupabase,
+  syncPendingProgress,
 } from '../lib/storage'
 import type { Book, Chapter, Recording, User } from '../types'
 
@@ -77,6 +78,7 @@ type AppAction =
   | { type: 'DELETE_RECORDING'; payload: string }
   | { type: 'UPDATE_PROGRESS'; payload: { chapterId: string; progress: ChapterProgress } }
   | { type: 'ADD_SYNC_ERROR'; payload: SyncError }
+  | { type: 'CLEAR_SYNC_ERROR'; payload: string }
   | { type: 'CLEAR_SYNC_ERRORS' }
 
 // ============================================
@@ -166,6 +168,10 @@ function appReducer(state: AppState, action: AppAction): AppState {
         ...state,
         syncErrors: [...state.syncErrors, action.payload].slice(-10),
       }
+
+    case 'CLEAR_SYNC_ERROR':
+      if (!state.syncErrors.some(error => error.message === action.payload)) return state
+      return { ...state, syncErrors: state.syncErrors.filter(error => error.message !== action.payload) }
 
     case 'CLEAR_SYNC_ERRORS':
       return { ...state, syncErrors: [] }
@@ -290,8 +296,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // Wire up sync error handler from storage layer
   useEffect(() => {
-    setSyncErrorHandler((error) => {
-      dispatch({ type: 'ADD_SYNC_ERROR', payload: error })
+    setSyncErrorHandler((error, resolved) => {
+      if (resolved) dispatch({ type: 'CLEAR_SYNC_ERROR', payload: error.message })
+      else dispatch({ type: 'ADD_SYNC_ERROR', payload: error })
     })
     return () => setSyncErrorHandler(null)
   }, [])
@@ -393,7 +400,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const handleOnline = () => {
       dispatch({ type: 'SET_ONLINE', payload: true })
-      refreshData() // Sync when back online
+      void syncPendingProgress()
+      void refreshData()
     }
 
     const handleOffline = () => {

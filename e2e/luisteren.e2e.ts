@@ -66,6 +66,7 @@ test('hoofdstuk uit: het volgende voorgelezen hoofdstuk komt vanzelf', async ({ 
     audio.currentTime = audio.duration - 3
   })
   await expect(page.getByRole('heading', { name: 'Kikker is bang' })).toBeVisible({ timeout: 40_000 })
+  await expect.poll(() => position(page), { timeout: 15_000 }).toBeGreaterThan(1)
   // Ook nadat het volgende hoofdstuk is begonnen blijft hoofdstuk 1 uitgeluisterd
   await page.waitForTimeout(3000)
   const done = (await backend.state()).tables.progress.find((p) => p.chapter_id === ids.kikker1)
@@ -131,6 +132,32 @@ test('audiobestand is weg: het kind krijgt een melding, geen eeuwig draaiend wie
   await page.getByRole('button', { name: /Kikker en de vreemdeling/ }).click()
   await expect(page.getByRole('heading', { name: 'Kon audio niet laden' })).toBeVisible({ timeout: 20_000 })
   await expect(page.getByRole('button', { name: 'Opnieuw proberen' })).toBeVisible()
+  // A missing file must not trap a child behind an error screen. The next
+  // recorded chapter remains reachable without first recovering this file.
+  await page.getByRole('button', { name: 'Volgend hoofdstuk' }).click()
+  await expect(page.getByRole('heading', { name: 'Kikker is bang' })).toBeVisible()
+})
+
+test('verversen vervangt een verouderde opname en speelt de actuele versie', async ({ page }) => {
+  const stale = baseSeed()
+  const staleRecording = stale.tables.recordings.find((row) => row.id === ids.recKikker1)!
+  staleRecording.audio_url = audioUrl('verouderde-opname.webm')
+  staleRecording.duration_seconds = 2
+  await backend.reset(stale)
+
+  await chooseListener(page)
+  await page.getByRole('button', { name: /Kikker is Kikker/ }).click()
+  await page.getByRole('button', { name: /Kikker en de vreemdeling/ }).click()
+  await expect(page.getByRole('heading', { name: 'Kon audio niet laden' })).toBeVisible({ timeout: 20_000 })
+
+  // The listener still has the stale row selected. The server now exposes the
+  // current recording under the same id, as happens after a completed sync.
+  await backend.reset(baseSeed())
+  await page.getByRole('button', { name: 'Opname verversen' }).click()
+  await expect.poll(() => page.evaluate(() => document.querySelector('audio')?.currentSrc ?? '')).toContain(`${ids.recKikker1}.webm`)
+
+  await page.getByRole('button', { name: 'Afspelen' }).click()
+  await expect.poll(() => position(page), { timeout: 15_000 }).toBeGreaterThan(1)
 })
 
 test('terugknop van de telefoon gaat één stap terug, niet de app uit', async ({ page }) => {

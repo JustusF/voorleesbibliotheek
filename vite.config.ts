@@ -22,17 +22,17 @@ export default defineConfig({
         globPatterns: ['**/*.{js,css,html,svg,png,woff,woff2}'],
         runtimeCaching: [
           {
-            // Cache audio files from Supabase storage
-            urlPattern: /^https:\/\/.*\.supabase\.co\/storage\/.*\.(mp3|wav|ogg|m4a|webm)$/i,
+            // Store only complete CORS responses; a streamed range cannot serve later seeks.
+            urlPattern: /^https:\/\/.*\.supabase\.co\/storage\/.*\.(mp3|wav|ogg|m4a|mp4|webm)$/i,
             handler: 'CacheFirst',
             options: {
-              cacheName: 'audio-cache',
+              cacheName: 'audio-cache-v2',
               expiration: {
                 maxEntries: 100,
                 maxAgeSeconds: 30 * 24 * 60 * 60, // 30 days
               },
               cacheableResponse: {
-                statuses: [0, 200],
+                statuses: [200],
               },
               rangeRequests: true,
             },

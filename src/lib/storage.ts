@@ -20,7 +20,7 @@ export interface SyncError {
   timestamp: Date
 }
 
-type SyncErrorHandler = (error: SyncError) => void
+type SyncErrorHandler = (error: SyncError, resolved?: boolean) => void
 let syncErrorHandler: SyncErrorHandler | null = null
 
 export function setSyncErrorHandler(handler: SyncErrorHandler | null): void {
@@ -101,7 +101,9 @@ function savePendingOperations(operations: PendingOperation[]): void {
 }
 
 function addPendingOperation(op: Omit<PendingOperation, 'id' | 'timestamp' | 'retryCount' | 'lastAttempt'>): void {
-  const operations = getPendingOperations()
+  const operations = getPendingOperations().filter(existing =>
+    op.table !== 'progress' || existing.table !== 'progress' || progressScope(existing) !== progressScope(op)
+  )
   operations.push({
     ...op,
     id: crypto.randomUUID(),
@@ -112,62 +114,110 @@ function addPendingOperation(op: Omit<PendingOperation, 'id' | 'timestamp' | 're
   savePendingOperations(operations)
 }
 
-// Process pending operations when back online
+const progressSyncMessage = 'Je luisterplek is hier bewaard. Andere apparaten zijn nog niet bijgewerkt.'
+
+function progressScope(op: Pick<PendingOperation, 'data'>): string {
+  return `${op.data.listener_id}/${op.data.chapter_id}`
+}
+
+function isListenerProgress(op: PendingOperation): boolean {
+  return op.table === 'progress' && typeof op.data.listener_id === 'string' && op.data.listener_id.length > 0
+}
+
+let pendingProgressSync: Promise<void> | null = null
+
+export function syncPendingProgress(): Promise<void> {
+  if (!supabase || !navigator.onLine) return Promise.resolve()
+  if (pendingProgressSync) return pendingProgressSync
+  const db = supabase
+
+  const sync = async () => {
+    const attempted = new Set<string>()
+    while (navigator.onLine) {
+      // Earlier versions could leave several failed writes for the same chapter.
+      const progress = new Map<string, PendingOperation>()
+      for (const op of getPendingOperations()) {
+        if (isListenerProgress(op)) progress.set(progressScope(op), op)
+      }
+      const op = [...progress.values()].find(item => !attempted.has(item.id))
+      if (!op) break
+      attempted.add(op.id)
+
+      try {
+        const data = op.data as unknown as ProgressRow & { listener_id: string }
+        // A retry must not undo a newer position from a different device.
+        // A missing row can be inserted. A competing insert wins over this retry.
+        const { data: updated, error } = await db.from('progress').update(data)
+          .eq('chapter_id', data.chapter_id).eq('listener_id', data.listener_id)
+          .lte('last_played', data.last_played).select('id')
+        if (error) throw error
+        if (!updated?.length) {
+          const { error: insertError } = await db.from('progress').upsert(data, {
+            onConflict: 'chapter_id,listener_id', ignoreDuplicates: true,
+          })
+          if (insertError) throw insertError
+        }
+
+        const queued = getPendingOperations()
+        const index = queued.findIndex(item => item.id === op.id)
+        if (index >= 0) {
+          savePendingOperations(queued.filter((item, i) =>
+            i > index || item.table !== 'progress' || progressScope(item) !== progressScope(op)
+          ))
+        }
+      } catch (error) {
+        console.warn('Luisterplek synchroniseren mislukt:', error)
+      }
+    }
+
+    if (getPendingOperations().some(isListenerProgress)) {
+      reportSyncError(progressSyncMessage, 'progress', 'upsert')
+    } else {
+      syncErrorHandler?.({ message: progressSyncMessage, table: 'progress', timestamp: new Date() }, true)
+    }
+  }
+
+  pendingProgressSync = Promise.resolve().then(sync).finally(() => { pendingProgressSync = null })
+  return pendingProgressSync
+}
+
+// Administrative mutations still require a valid admin session.
 export async function processPendingOperations(): Promise<{ success: number; failed: number }> {
   if (!isSupabaseConfigured || !hasAdminSession()) return { success: 0, failed: 0 }
 
-  const operations = getPendingOperations()
+  const operations = getPendingOperations().filter(op => op.table !== 'progress')
   const now = Date.now()
   let success = 0
   let failed = 0
   const updatedOps: PendingOperation[] = []
 
   for (const op of operations) {
-    // Remove ops older than 7 days
     const ageMs = now - new Date(op.timestamp).getTime()
-    if (ageMs > MAX_AGE_DAYS * 24 * 60 * 60 * 1000) {
-      continue // Drop expired op
-    }
+    if (ageMs > MAX_AGE_DAYS * 24 * 60 * 60 * 1000 || op.retryCount >= MAX_RETRIES) continue
 
-    // Remove ops that exceeded max retries
-    if (op.retryCount >= MAX_RETRIES) {
-      continue // Drop exhausted op
-    }
-
-    // Backoff: skip if lastAttempt was less than (retryCount * 30s) ago
-    if (op.lastAttempt) {
-      const backoffMs = op.retryCount * 30_000
-      const timeSinceLastAttempt = now - new Date(op.lastAttempt).getTime()
-      if (timeSinceLastAttempt < backoffMs) {
-        updatedOps.push(op) // Keep for next cycle
-        continue
-      }
+    if (op.lastAttempt && now - new Date(op.lastAttempt).getTime() < op.retryCount * 30_000) {
+      updatedOps.push(op)
+      continue
     }
 
     try {
-      const data = op.data
-      if (op.table === 'progress') {
-        await adminApi.upsert('progress', data as Record<string, unknown>, 'chapter_id,listener_id')
-      } else if (op.operation === 'insert') {
-        await adminApi.upsert(op.table, data as Record<string, unknown>)
+      if (op.operation === 'insert') {
+        await adminApi.upsert(op.table, op.data)
       } else if (op.operation === 'update') {
-        await adminApi.update(op.table, op.data.id as string, data as Record<string, unknown>)
+        await adminApi.update(op.table, op.data.id as string, op.data)
       } else if (op.operation === 'delete') {
         await adminApi.delete(op.table, op.data.id as string)
       }
       success++
     } catch (error) {
       console.error(`Failed to process pending operation ${op.id}:`, error)
-      updatedOps.push({
-        ...op,
-        retryCount: op.retryCount + 1,
-        lastAttempt: new Date().toISOString(),
-      })
+      updatedOps.push({ ...op, retryCount: op.retryCount + 1, lastAttempt: new Date().toISOString() })
       failed++
     }
   }
 
-  savePendingOperations(updatedOps)
+  const ids = new Set(operations.map(op => op.id))
+  savePendingOperations([...getPendingOperations().filter(op => !ids.has(op.id)), ...updatedOps])
   return { success, failed }
 }
 
@@ -214,29 +264,8 @@ function getAllProgressKeys(): string[] {
   return keys
 }
 
-function listenerIdFromProgressKey(key: string): string | null {
-  if (key === STORAGE_KEYS.progress) return null
-  return key.slice(`${STORAGE_KEYS.progress}_`.length) || null
-}
-
 function progressKeyForListener(listenerId: string | null): string {
   return listenerId ? `${STORAGE_KEYS.progress}_${listenerId}` : STORAGE_KEYS.progress
-}
-
-function localProgressRows(): ProgressRow[] {
-  return getAllProgressKeys().flatMap((key) => {
-    const listenerId = listenerIdFromProgressKey(key)
-    const progress = loadFromStorage<Record<string, ChapterProgress>>(key, {})
-    return Object.values(progress).map((entry) => ({
-      chapter_id: entry.chapterId,
-      recording_id: entry.recordingId,
-      listener_id: listenerId,
-      playback_position: entry.currentTime,
-      duration: entry.duration,
-      completed: entry.completed,
-      last_played: entry.lastPlayed,
-    }))
-  })
 }
 
 function mergeRemoteProgressRows(rows: unknown[]): void {
@@ -249,6 +278,8 @@ function mergeRemoteProgressRows(rows: unknown[]): void {
     const listenerId = typeof progress.listener_id === 'string' ? progress.listener_id : null
     const key = progressKeyForListener(listenerId)
     grouped[key] ||= loadFromStorage<Record<string, ChapterProgress>>(key, {})
+    const local = grouped[key][progress.chapter_id]
+    if (local && progress.last_played && Date.parse(local.lastPlayed) > Date.parse(progress.last_played)) continue
     grouped[key][progress.chapter_id] = {
       chapterId: progress.chapter_id,
       recordingId: progress.recording_id,
@@ -804,6 +835,18 @@ export async function getRecordingsAsync(): Promise<Recording[]> {
   return loadFromStorage(STORAGE_KEYS.recordings, [])
 }
 
+export async function refreshChapterRecordings(chapterId: string): Promise<Recording[]> {
+  if (!supabase) return getRecordingsForChapter(chapterId)
+
+  const { data, error } = await supabase.from('recordings').select('*').eq('chapter_id', chapterId)
+    .order('created_at', { ascending: false })
+  if (error) throw error
+
+  const current = getRecordings().filter(recording => recording.chapter_id !== chapterId)
+  saveToStorage(STORAGE_KEYS.recordings, [...current, ...data])
+  return data
+}
+
 export function getRecordings(): Recording[] {
   return loadFromStorage(STORAGE_KEYS.recordings, [])
 }
@@ -1317,7 +1360,7 @@ export function saveChapterProgress(
   const resolvedListenerId = listenerId !== undefined ? listenerId : getActiveListener()
   const key = progressKeyForListener(resolvedListenerId)
   const progress = loadFromStorage<Record<string, ChapterProgress>>(key, {})
-  const completed = duration > 0 && currentTime >= duration - 5
+  const completed = duration > 0 && currentTime >= duration - Math.min(5, duration * 0.1)
   const lastPlayed = new Date().toISOString()
   progress[chapterId] = {
     chapterId,
@@ -1329,42 +1372,47 @@ export function saveChapterProgress(
   }
   saveToStorage(key, progress)
 
-  if (isSupabaseConfigured && supabase) {
-    const progressData = {
-      chapter_id: chapterId,
-      recording_id: recordingId,
-      listener_id: resolvedListenerId,
-      playback_position: currentTime,
-      duration,
-      completed,
-      last_played: lastPlayed,
-    }
-    supabase.from('progress').upsert(progressData, { onConflict: 'chapter_id,listener_id' }).then(({ error }) => {
-      if (error) {
-        reportSyncError('Voortgang opslaan mislukt', 'progress', 'upsert')
-        addPendingOperation({
-          table: 'progress',
-          operation: 'insert',
-          data: progressData as unknown as Record<string, unknown>,
-        })
-      }
+  if (isSupabaseConfigured && resolvedListenerId) {
+    addPendingOperation({
+      table: 'progress',
+      operation: 'insert',
+      data: {
+        chapter_id: chapterId,
+        recording_id: recordingId,
+        listener_id: resolvedListenerId,
+        playback_position: currentTime,
+        duration,
+        completed,
+        last_played: lastPlayed,
+      } satisfies ProgressRow,
     })
+    void syncPendingProgress()
   }
 }
 
 // Migrate old global progress to a specific listener
 export function migrateGlobalProgress(listenerId: string): void {
   const globalProgress = loadFromStorage<Record<string, ChapterProgress>>(STORAGE_KEYS.progress, {})
-  if (Object.keys(globalProgress).length > 0) {
-    const listenerKey = `${STORAGE_KEYS.progress}_${listenerId}`
-    const existingListenerProgress = loadFromStorage<Record<string, ChapterProgress>>(listenerKey, {})
-    // Only migrate if listener doesn't already have progress
-    if (Object.keys(existingListenerProgress).length === 0) {
-      saveToStorage(listenerKey, globalProgress)
+  if (Object.keys(globalProgress).length === 0 || Object.keys(getProgress(listenerId)).length > 0) return
+
+  saveToStorage(progressKeyForListener(listenerId), globalProgress)
+
+  // Only assign earlier failed writes that match a position migrated from
+  // this browser. Untagged rows from other devices must stay unassigned.
+  const migrated = getPendingOperations().filter(op => {
+    if (op.table !== 'progress' || isListenerProgress(op)) return false
+    const local = globalProgress[String(op.data.chapter_id)]
+    return Boolean(local && local.recordingId === op.data.recording_id && local.lastPlayed === op.data.last_played)
+  })
+  if (migrated.length > 0) {
+    for (const op of migrated) {
+      addPendingOperation({ table: 'progress', operation: 'insert', data: { ...op.data, listener_id: listenerId } })
     }
-    // Clear global progress after migration
-    saveToStorage(STORAGE_KEYS.progress, {})
+    const migratedIds = new Set(migrated.map(op => op.id))
+    savePendingOperations(getPendingOperations().filter(op => !migratedIds.has(op.id)))
+    void syncPendingProgress()
   }
+  saveToStorage(STORAGE_KEYS.progress, {})
 }
 
 // ============================================
@@ -1532,12 +1580,6 @@ async function pushLocalOnlyRecords(): Promise<void> {
   if (localRecordings.length > 0) {
     await adminApi.upsertMany('recordings', localRecordings as unknown as Record<string, unknown>[]).catch((e) => console.warn('Push local recordings:', e))
   }
-
-  const progressRows = localProgressRows()
-  if (progressRows.length > 0) {
-    await adminApi.upsertMany('progress', progressRows as unknown as Record<string, unknown>[], 'chapter_id,listener_id')
-      .catch((e) => console.warn('Push local progress:', e))
-  }
 }
 
 // Sync local data to Supabase (call this when coming online or on app start)
@@ -1567,11 +1609,7 @@ export async function syncToSupabase(): Promise<void> {
       .catch(() => reportSyncError('Opnames synchroniseren mislukt', 'recordings', 'upsert'))
   }
 
-  const progressRows = localProgressRows()
-  if (progressRows.length > 0) {
-    await adminApi.upsertMany('progress', progressRows as unknown as Record<string, unknown>[], 'chapter_id,listener_id')
-      .catch(() => reportSyncError('Voortgang synchroniseren mislukt', 'progress', 'upsert'))
-  }
+  await syncPendingProgress()
 
   console.log('Sync complete!')
 }
@@ -1635,6 +1673,7 @@ export async function syncFromSupabase(): Promise<void> {
   if (remoteProgress) {
     mergeRemoteProgressRows(remoteProgress)
   }
+  void syncPendingProgress()
 
   // Clean up any orphaned data after sync
   const { removedRecordings, removedChapters, removedProgress } = cleanupOrphanedData()

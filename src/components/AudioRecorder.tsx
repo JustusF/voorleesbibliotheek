@@ -51,6 +51,10 @@ export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, cha
   const audioContextRef = useRef<AudioContext | null>(null)
   const wakeLockRef = useRef<WakeLockSentinel | null>(null)
   const sessionIdRef = useRef<string>('')
+  const pendingBackupWritesRef = useRef(new Set<Promise<void>>())
+  const recorderStopPromiseRef = useRef<Promise<void> | null>(null)
+  const resolveRecorderStopRef = useRef<(() => void) | null>(null)
+  const discardOnStopRef = useRef(false)
   const [audioLevels, setAudioLevels] = useState<number[]>(Array(20).fill(0))
   const [showRecordingFlash, setShowRecordingFlash] = useState(false)
   const WARNING_DURATION = 45 * 60 // warn at 45 minutes
@@ -102,6 +106,10 @@ export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, cha
   // Cleanup on unmount to prevent dangling mic/recorder
   useEffect(() => {
     return () => {
+      // The parent may already have cleared IndexedDB while changing screens.
+      // Ignore the final MediaRecorder chunk in that case, otherwise it can
+      // recreate a recoverable recording after a deliberate cancel.
+      discardOnStopRef.current = true
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.stop()
       }
@@ -228,22 +236,32 @@ export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, cha
       mediaRecorderRef.current = mediaRecorder
       chunksRef.current = []
       chunkIndexRef.current = 0
+      discardOnStopRef.current = false
+      recorderStopPromiseRef.current = new Promise((resolve) => {
+        resolveRecorderStopRef.current = resolve
+      })
 
       mediaRecorder.ondataavailable = (e) => {
-        if (e.data.size > 0) {
+        if (e.data.size > 0 && !discardOnStopRef.current) {
           chunksRef.current.push(e.data)
           // Save each chunk to IndexedDB as backup
           const idx = chunkIndexRef.current++
-          saveChunkToBackup(sessionIdRef.current, idx, e.data)
+          const write = saveChunkToBackup(sessionIdRef.current, idx, e.data)
+          pendingBackupWritesRef.current.add(write)
+          void write.finally(() => pendingBackupWritesRef.current.delete(write))
         }
       }
 
-      mediaRecorder.onstop = () => {
-        const blob = new Blob(chunksRef.current, { type: mimeType })
-        blobRef.current = blob
-        const url = URL.createObjectURL(blob)
-        setAudioUrl(url)
-        setState('recorded')
+      mediaRecorder.onstop = async () => {
+        // A final dataavailable event precedes stop. Wait until IndexedDB has
+        // accepted every queued chunk before allowing save or cancel to clear it.
+        await Promise.allSettled([...pendingBackupWritesRef.current])
+        if (!discardOnStopRef.current) {
+          const blob = new Blob(chunksRef.current, { type: mimeType })
+          blobRef.current = blob
+          setAudioUrl(URL.createObjectURL(blob))
+          setState('recorded')
+        }
         // Stop original microphone stream
         stream.getTracks().forEach(track => track.stop())
         streamRef.current = null
@@ -261,6 +279,9 @@ export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, cha
         releaseWakeLock(wakeLockRef.current)
         wakeLockRef.current = null
         setAudioLevels(Array(20).fill(0))
+        resolveRecorderStopRef.current?.()
+        resolveRecorderStopRef.current = null
+        recorderStopPromiseRef.current = null
       }
 
       // Start recording with 10-second timeslice for incremental chunk capture
@@ -391,6 +412,15 @@ export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, cha
     setDuration(0)
     setState('idle')
   }, [audioUrl])
+
+  const cancelRecording = useCallback(async () => {
+    discardOnStopRef.current = true
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop()
+    }
+    await recorderStopPromiseRef.current
+    await onCancel()
+  }, [onCancel])
 
   const confirmRecording = useCallback(() => {
     if (blobRef.current) {
@@ -597,20 +627,20 @@ export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, cha
       {/* Action buttons */}
       <div className="flex gap-4 justify-center">
         {(state === 'idle' || state === 'permission_denied') && (
-          <Button variant="ghost" onClick={onCancel}>
+          <Button variant="ghost" onClick={() => void cancelRecording()}>
             Annuleren
           </Button>
         )}
 
         {state === 'recording' && (
-          <Button variant="ghost" onClick={onCancel}>
+          <Button variant="ghost" onClick={() => void cancelRecording()}>
             Annuleren
           </Button>
         )}
 
         {state === 'paused' && (
           <>
-            <Button variant="ghost" onClick={onCancel}>
+            <Button variant="ghost" onClick={() => void cancelRecording()}>
               Annuleren
             </Button>
             <Button variant="primary" onClick={resumeRecording}>

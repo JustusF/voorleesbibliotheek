@@ -8,6 +8,7 @@ import { StorageWarning } from './components/StorageWarning'
 import { RealtimeNotifier } from './components/RealtimeNotifier'
 import { ToastProvider } from './components/ui'
 import { isSupabaseConfigured } from './lib/supabase'
+import { syncPendingProgress } from './lib/storage'
 
 // Lazy-load pages that aren't immediately needed
 const ListenPage = lazy(() => import('./pages/ListenPage').then(m => ({ default: m.ListenPage })))
@@ -74,25 +75,45 @@ function SyncIndicator({ status, isOnline }: { status: SyncStatus; isOnline: boo
 
 function SyncErrorBanner() {
   const { syncErrors, clearSyncErrors } = useSyncErrors()
+  const { isOnline } = useSyncStatus()
+  const [retrying, setRetrying] = useState(false)
+  const canRetry = syncErrors.some(error => error.table === 'progress' && error.operation === 'upsert')
 
   if (syncErrors.length === 0) return null
+
+  const retry = async () => {
+    setRetrying(true)
+    try {
+      await syncPendingProgress()
+    } finally {
+      setRetrying(false)
+    }
+  }
 
   return (
     <motion.div
       initial={{ opacity: 0, y: -20 }}
       animate={{ opacity: 1, y: 0 }}
-      className="fixed top-4 left-4 right-4 z-50 max-w-md mx-auto"
+      className="sync-error-notice fixed top-[max(1rem,env(safe-area-inset-top))] left-4 right-4 z-50 max-w-md mx-auto"
     >
-      <div className="bg-sunset/95 text-white rounded-2xl shadow-lifted px-4 py-3 flex items-center gap-3">
-        <svg className="w-5 h-5 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-        </svg>
-        <span className="text-sm flex-1">
-          {syncErrors.length} {syncErrors.length === 1 ? 'item' : 'items'} niet gesynchroniseerd
-        </span>
+      <div className="bg-sunset-light text-ink rounded-2xl shadow-lifted px-4 py-3 flex flex-wrap items-center gap-x-3 gap-y-1">
+        <div className="text-sm flex-1 basis-full" role="status">
+          {syncErrors.map(error => <p key={error.message}>{error.message}</p>)}
+        </div>
+        {canRetry && (
+          <button
+            type="button"
+            onClick={retry}
+            disabled={!isOnline || retrying}
+            className="min-h-11 underline font-semibold text-sm disabled:opacity-70"
+          >
+            {retrying ? 'Bezig met bijwerken…' : 'Nu bijwerken'}
+          </button>
+        )}
         <button
+          type="button"
           onClick={clearSyncErrors}
-          className="text-white/80 hover:text-white text-xs font-medium"
+          className="min-h-11 ml-auto px-1 text-sm font-medium"
           aria-label="Melding sluiten"
         >
           Sluiten

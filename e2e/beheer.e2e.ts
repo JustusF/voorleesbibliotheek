@@ -81,3 +81,23 @@ test('verkeerde pincode: duidelijke melding en niets is aanpasbaar', async ({ pa
   await typePin(page, ADMIN_PIN)
   await expect(page.getByRole('heading', { name: /boeken/ })).toBeVisible()
 })
+
+test('na een fout probeert beheer alleen de nog ontbrekende hoofdstukken opnieuw', async ({ page }) => {
+  await login(page)
+  await page.getByRole('button', { name: '+ Boek toevoegen' }).click()
+  await page.getByPlaceholder('Bijv. Kikker en zijn vriendjes').fill('Boek met herhaalpoging')
+  await page.getByPlaceholder(/De ontmoeting/).fill('Eerste hoofdstuk\nTweede hoofdstuk')
+  await backend.rules([{ match: 'rest:chapters:POST', status: 500, times: 1 }])
+  await page.getByRole('button', { name: 'Toevoegen', exact: true }).click()
+  await expect(page.getByText(/Het boek is bewaard/)).toBeVisible()
+  await expect(page.getByPlaceholder('Bijv. Kikker en zijn vriendjes')).toBeDisabled()
+
+  await page.getByRole('button', { name: 'Opnieuw proberen', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Nieuw boek toevoegen' })).toBeHidden()
+
+  const state = await backend.state()
+  const books = state.tables.books.filter(book => book.title === 'Boek met herhaalpoging')
+  expect(books).toHaveLength(1)
+  expect(state.tables.chapters.filter(chapter => chapter.book_id === books[0].id).map(chapter => chapter.title))
+    .toEqual(['Eerste hoofdstuk', 'Tweede hoofdstuk'])
+})

@@ -103,6 +103,11 @@ button, a, [role="button"] {
   color: var(--color-cocoa);
 }
 
+/* A save notice can wait until the player closes. Keep its controls clear. */
+body:has([data-audio-player]) .sync-error-notice {
+  display: none;
+}
+
 /* Smooth scrolling */
 @media (prefers-reduced-motion: no-preference) {
   html {
