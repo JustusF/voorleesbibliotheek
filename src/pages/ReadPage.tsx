@@ -10,6 +10,7 @@ import { uploadAudioFile } from '../lib/audioUpload'
 import { checkAvailableStorage, type StorageCheckResult } from '../lib/storageSpaceCheck'
 import { checkChapterLock, acquireLock, releaseLock, releaseLockOnPageHide, LOCK_RENEW_MS, type LockCheckResult } from '../lib/recordingLock'
 import { clearBackup, getRecoverableRecording } from '../lib/recordingBackup'
+import { assembleDraftForUpload, deleteRecordingDraft, formatDraftDuration, getRecordingDraft, getRecordingDrafts, saveDraftSegment, withDraftUpload, type RecordingDraft } from '../lib/recordingDrafts'
 import { chapterLink, getKnownReader, getLastBookForReader, rememberReader } from '../lib/resume'
 import type { Book, Chapter, User, Recording } from '../types'
 
@@ -70,7 +71,7 @@ function wizardReducer(state: WizardState, action: WizardAction): WizardState {
     case 'BACK_TO_BOOK':
       return { ...state, step: 'book', selectedBook: null }
     case 'BACK_TO_CHAPTER':
-      return { ...state, step: 'chapter', currentChapter: null }
+      return { ...state, step: 'chapter', currentChapter: null, recordMode: null }
     case 'BACK_TO_RECORD':
       return { ...state, step: 'record', recordMode: null }
     case 'RESET_FOR_NEW_BOOK':
@@ -161,6 +162,11 @@ export function ReadPage() {
   // A recording that was cut off (tab closed, phone locked) and can be finished
   const [interrupted, setInterrupted] = useState<{ book: Book; chapter: Chapter; seconds: number } | null>(null)
   const [recoverOnMount, setRecoverOnMount] = useState(false)
+  const [drafts, setDrafts] = useState<RecordingDraft[]>([])
+  const [sendingDraftId, setSendingDraftId] = useState<string | null>(null)
+  const [draftToDelete, setDraftToDelete] = useState<RecordingDraft | null>(null)
+  const savingRecordingRef = useRef(false)
+  const captureBaseRef = useRef<RecordingDraft | null>(null)
 
   // Each wizard screen starts at its heading. Without this, choosing a book
   // from the bottom of a long list can leave the next screen blank in view.
@@ -176,6 +182,18 @@ export function ReadPage() {
     setBooks(getBooks())
     setUsers(getUsers())
   }, [])
+
+  const refreshDrafts = useCallback(async () => {
+    try {
+      setDrafts(selectedReader ? await getRecordingDrafts(selectedReader.id) : [])
+    } catch (error) {
+      console.warn('Concepten ophalen mislukt:', error)
+    }
+  }, [selectedReader])
+
+  useEffect(() => {
+    void refreshDrafts()
+  }, [refreshDrafts])
 
   // Offer the cut-off recording on the chapter list, named by chapter. It used
   // to pop up inside whatever chapter was opened next and was saved there.
@@ -343,16 +361,114 @@ export function ReadPage() {
     if (!currentChapter || !selectedReader) return
     const hasLock = await ensureActiveLock(currentChapter, selectedReader)
     if (!hasLock) return
+    captureBaseRef.current = drafts.find(draft => draft.chapterId === currentChapter.id && draft.readerId === selectedReader.id) ?? null
     dispatch({ type: 'SET_RECORD_MODE', mode })
   }
 
   // Release lock when canceling
   const handleCancelRecording = async () => {
+    captureBaseRef.current = null
     // Cancel is deliberate: do not offer this take back later as "interrupted"
     await clearBackup()
     setRecoverOnMount(false)
     await releaseActiveLock()
     dispatch({ type: 'SET_RECORD_MODE', mode: null })
+  }
+
+  const handleSaveForLater = async (blob: Blob, duration: number) => {
+    if (!currentChapter || !selectedReader || !selectedBook || savingRecordingRef.current) return
+    savingRecordingRef.current = true
+    setIsSaving(true)
+    setSaveProgress(0)
+    setSaveError(null)
+    try {
+      await saveDraftSegment({
+        chapterId: currentChapter.id,
+        readerId: selectedReader.id,
+        bookId: selectedBook.id,
+        segment: blob,
+        durationSeconds: duration,
+        base: captureBaseRef.current,
+      })
+      captureBaseRef.current = null
+      await clearBackup()
+      await refreshDrafts()
+      void releaseActiveLock().catch(error => console.warn('Opnameslot vrijgeven mislukt:', error))
+      dispatch({ type: 'BACK_TO_CHAPTER' })
+    } catch (error) {
+      console.warn('Concept bewaren mislukt:', error)
+      setSaveError('Het concept kon niet worden bewaard. Je opname staat nog klaar op dit scherm.')
+    } finally {
+      savingRecordingRef.current = false
+      setIsSaving(false)
+    }
+  }
+
+  const finishSave = async (readerId: string, sentDraft?: RecordingDraft | null) => {
+    if (sentDraft) await deleteRecordingDraft(sentDraft).catch(error => console.warn('Verstuurd concept opruimen mislukt:', error))
+    await refreshDrafts()
+    setReaderRecordings(getRecordingsForReader(readerId))
+    await releaseActiveLock()
+    setSaveError(null)
+    dispatch({ type: 'SET_STEP', step: 'success' })
+  }
+
+  const handleSendDraft = async (draft: RecordingDraft) => {
+    if (selectedReader?.id !== draft.readerId || savingRecordingRef.current) return
+    const chapter = getChapter(draft.chapterId)
+    if (!chapter) return
+    savingRecordingRef.current = true
+    setSendingDraftId(draft.id)
+    setStepError(null)
+    setIsSaving(true)
+    setSaveProgress(0)
+    try {
+      await ensureActiveLock(chapter, selectedReader, true)
+      await withDraftUpload(draft.chapterId, draft.readerId, async () => {
+        const current = await getRecordingDraft(draft.chapterId, draft.readerId)
+        if (!current) {
+          setStepError('Dit concept staat niet meer op dit apparaat.')
+          await refreshDrafts()
+          return
+        }
+        dispatch({ type: 'SET_CHAPTER', chapter })
+        const assembled = await assembleDraftForUpload(current)
+        await replaceRecordingAsync(chapter.id, draft.readerId, assembled.blob, Math.round(assembled.durationSeconds), setSaveProgress)
+        await finishSave(draft.readerId, current)
+      })
+    } catch (error) {
+      console.error('Fout bij versturen concept:', error)
+      setStepError(error instanceof Error ? error.message : 'Het concept kon niet worden verstuurd. Het blijft op dit apparaat bewaard.')
+    } finally {
+      await releaseActiveLock()
+      savingRecordingRef.current = false
+      setIsSaving(false)
+      setSendingDraftId(null)
+    }
+  }
+
+  const handleDeleteDraft = async () => {
+    if (!draftToDelete || savingRecordingRef.current) return
+    try {
+      await deleteRecordingDraft(draftToDelete)
+      await refreshDrafts()
+      setDraftToDelete(null)
+    } catch (error) {
+      console.warn('Concept verwijderen mislukt:', error)
+      setDraftToDelete(null)
+      setStepError('Het concept kon niet worden verwijderd. Probeer het opnieuw.')
+    }
+  }
+
+  const handleContinueDraft = async (draft: RecordingDraft) => {
+    if (!selectedReader) return
+    const chapter = getChapter(draft.chapterId)
+    const book = chapter ? getBook(chapter.book_id) : undefined
+    if (!chapter || !book) return
+    await ensureActiveLock(chapter, selectedReader, true)
+    captureBaseRef.current = draft
+    setBookChapters(getChaptersForBook(book.id))
+    dispatch({ type: 'RESUME_INTERRUPTED', book, chapter })
   }
 
   const handleCancelOverwrite = async () => {
@@ -405,6 +521,7 @@ export function ReadPage() {
     if (!interrupted || !selectedReader) return
     await ensureActiveLock(interrupted.chapter, selectedReader, true)
     setBookChapters(getChaptersForBook(interrupted.book.id))
+    captureBaseRef.current = drafts.find(draft => draft.chapterId === interrupted.chapter.id && draft.readerId === selectedReader.id) ?? null
     setRecoverOnMount(true)
     dispatch({ type: 'RESUME_INTERRUPTED', book: interrupted.book, chapter: interrupted.chapter })
     setInterrupted(null)
@@ -437,34 +554,55 @@ export function ReadPage() {
   }
 
   const handleRecordingComplete = async (blob: Blob, duration: number) => {
-    if (!currentChapter || !selectedReader) return
-    // Saving a finished take is never held back by someone else's lock
-    await ensureActiveLock(currentChapter, selectedReader, true)
-
+    if (!currentChapter || !selectedReader || savingRecordingRef.current) return
+    savingRecordingRef.current = true
     setIsSaving(true)
     setSaveProgress(0)
+    setSaveError(null)
     try {
-      // Replaces this reader's earlier take of the chapter, if there is one
-      await replaceRecordingAsync(
-        currentChapter.id,
-        selectedReader.id,
-        blob,
-        duration,
-        (pct) => setSaveProgress(pct)
-      )
+      // Saving a finished take is never held back by someone else's lock.
+      await ensureActiveLock(currentChapter, selectedReader, true)
+      await withDraftUpload(currentChapter.id, selectedReader.id, async () => {
+        const draft = await getRecordingDraft(currentChapter.id, selectedReader.id) ?? captureBaseRef.current
+        const assembled = draft
+          ? await assembleDraftForUpload(draft, blob)
+          : { blob, durationSeconds: duration }
+        // Replaces this reader's earlier take of the chapter, if there is one
+        await replaceRecordingAsync(
+          currentChapter.id,
+          selectedReader.id,
+          assembled.blob,
+          Math.round(assembled.durationSeconds),
+          (pct) => setSaveProgress(pct)
+        )
 
-      // Upload succeeded: clear the IndexedDB backup
-      await clearBackup()
-      // Refresh reader's recordings for dashboard
-      setReaderRecordings(getRecordingsForReader(selectedReader.id))
-      // Release the lock after successful save
-      await releaseActiveLock()
-      setSaveError(null)
-      dispatch({ type: 'SET_STEP', step: 'success' })
+        captureBaseRef.current = null
+        await clearBackup()
+        await finishSave(selectedReader.id, draft)
+      })
     } catch (error) {
       console.error('Fout bij opslaan opname:', error)
-      setSaveError('Je opname is nog niet verstuurd. Controleer je internet en druk nog een keer op Opslaan. De opname blijft hier staan.')
+      try {
+        await saveDraftSegment({
+          chapterId: currentChapter.id,
+          readerId: selectedReader.id,
+          bookId: currentChapter.book_id,
+          segment: blob,
+          durationSeconds: duration,
+          base: captureBaseRef.current,
+        })
+        captureBaseRef.current = null
+        await clearBackup()
+        await refreshDrafts()
+        await releaseActiveLock()
+        setStepError('Versturen mislukt. Je opname is als concept op dit apparaat bewaard.')
+        dispatch({ type: 'BACK_TO_CHAPTER' })
+      } catch (draftError) {
+        console.warn('Opname als concept bewaren mislukt:', draftError)
+        setSaveError('Je opname staat nog op dit scherm. Probeer opnieuw op te slaan voordat je dit scherm sluit.')
+      }
     } finally {
+      savingRecordingRef.current = false
       setIsSaving(false)
     }
   }
@@ -611,6 +749,9 @@ export function ReadPage() {
     window.open(`https://wa.me/?text=${encodeURIComponent(`${text} ${url}`)}`, '_blank', 'noopener')
   }
 
+  const readerDrafts = drafts.filter(draft => draft.readerId === selectedReader?.id)
+  const bookDrafts = readerDrafts.filter(draft => draft.bookId === selectedBook?.id)
+  const otherDraftBooks = books.filter(book => book.id !== selectedBook?.id && readerDrafts.some(draft => draft.bookId === book.id))
   const nextUnread = [...bookChapters]
     .sort((a, b) => a.chapter_number - b.chapter_number)
     .find(ch => getRecordingsForChapter(ch.id).length === 0) ?? null
@@ -699,6 +840,16 @@ export function ReadPage() {
           <button onClick={() => setStepError(null)} className="shrink-0 px-2 text-sm text-cocoa-light underline">
             Sluiten
           </button>
+        </div>
+      )}
+
+      {(step === 'book' || step === 'chapter') && otherDraftBooks.length > 0 && (
+        <div className="relative z-10 mx-auto mb-5 flex max-w-2xl flex-wrap gap-2">
+          {otherDraftBooks.map(book => (
+            <Button key={book.id} variant="secondary" size="sm" disabled={isSaving} onClick={() => handleBookSelect(book)}>
+              Concept in {book.title}
+            </Button>
+          ))}
         </div>
       )}
 
@@ -970,31 +1121,57 @@ export function ReadPage() {
               </div>
             )}
 
+            {bookDrafts.length > 0 && (
+              <div className="mb-6 rounded-[20px] border border-sky/40 bg-sky/10 p-4">
+                <p className="font-display text-lg text-cocoa">Conceptopnames op dit apparaat</p>
+                <p className="text-sm text-cocoa-light mt-1">Je familie kan ze horen zodra je ze verstuurt.</p>
+                <div className="space-y-3 mt-4">
+                  {bookDrafts.map((draft) => {
+                    const chapter = getChapter(draft.chapterId)
+                    if (!chapter) return null
+                    return (
+                      <div key={draft.id} className="bg-white/80 rounded-xl p-3">
+                        <p className="font-medium text-cocoa leading-snug">Hoofdstuk {chapter.chapter_number} · {formatDraftDuration(draft.durationSeconds)}</p>
+                        {!/^hoofdstuk\s*\d+$/i.test(chapter.title.trim()) && <p className="text-sm text-cocoa-light">{chapter.title}</p>}
+                        <div className="flex flex-wrap gap-2 mt-3">
+                          <Button variant="primary" size="sm" disabled={sendingDraftId !== null} onClick={() => void handleContinueDraft(draft)}>Verder opnemen</Button>
+                          <Button variant="secondary" size="sm" className="hover:text-ink" disabled={sendingDraftId !== null} onClick={() => void handleSendDraft(draft)}>{sendingDraftId === draft.id ? 'Versturen...' : 'Alsnog versturen'}</Button>
+                          <Button variant="ghost" size="sm" disabled={sendingDraftId !== null} onClick={() => setDraftToDelete(draft)}>Verwijderen</Button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="space-y-3">
               {/* The one obvious next step: the first chapter nobody has read yet,
                   or a new chapter when everything is recorded */}
-              <motion.button
-                whileTap={{ scale: 0.98 }}
-                onClick={() => (nextUnread ? handleChapterSelect(nextUnread) : handleNewChapter())}
-                className="w-full p-5 bg-gradient-to-r from-honey to-honey-dark rounded-[20px] shadow-soft hover:shadow-lifted text-left flex items-center gap-4 transition-shadow"
-              >
-                <div className="w-12 h-12 shrink-0 rounded-[12px] bg-white/40 text-ink flex items-center justify-center">
-                  <Icon name="mic" className="w-6 h-6" />
-                </div>
-                <div>
-                  <span className="font-display text-xl text-ink block">
-                    Hoofdstuk {nextChapterNumber} voorlezen
-                  </span>
-                  <span className="text-ink/80 text-sm">
-                    {nextUnread && !/^hoofdstuk\s*\d+$/i.test(nextUnread.title.trim())
-                      ? nextUnread.title
-                      : 'Het volgende hoofdstuk'}
-                  </span>
-                </div>
-                <svg className="w-6 h-6 text-ink/80 ml-auto" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
-                </svg>
-              </motion.button>
+              {!bookDrafts.some(draft => draft.chapterId === nextUnread?.id) && (
+                <motion.button
+                  whileTap={{ scale: 0.98 }}
+                  onClick={() => (nextUnread ? handleChapterSelect(nextUnread) : handleNewChapter())}
+                  className="w-full p-5 bg-gradient-to-r from-honey to-honey-dark rounded-[20px] shadow-soft hover:shadow-lifted text-left flex items-center gap-4 transition-shadow"
+                >
+                  <div className="w-12 h-12 shrink-0 rounded-[12px] bg-white/40 text-ink flex items-center justify-center">
+                    <Icon name="mic" className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <span className="font-display text-xl text-ink block">
+                      Hoofdstuk {nextChapterNumber} voorlezen
+                    </span>
+                    <span className="text-ink/80 text-sm">
+                      {nextUnread && !/^hoofdstuk\s*\d+$/i.test(nextUnread.title.trim())
+                        ? nextUnread.title
+                        : 'Het volgende hoofdstuk'}
+                    </span>
+                  </div>
+                  <svg className="w-6 h-6 text-ink/80 ml-auto" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+                  </svg>
+                </motion.button>
+              )}
 
               {/* Existing chapters */}
               {bookChapters.length > 0 && (
@@ -1223,11 +1400,13 @@ export function ReadPage() {
             )}
             <AudioRecorder
               onRecordingComplete={handleRecordingComplete}
+              onSaveForLater={handleSaveForLater}
               onCancel={handleCancelRecording}
               onBusyChange={setRecorderBusy}
               chapterId={currentChapter?.id}
               readerId={selectedReader?.id}
               recoverOnMount={recoverOnMount}
+              draftDurationSeconds={currentChapter && selectedReader ? drafts.find((draft) => draft.chapterId === currentChapter.id && draft.readerId === selectedReader.id)?.durationSeconds : 0}
             />
 
             {/* Saving overlay */}
@@ -1372,6 +1551,17 @@ export function ReadPage() {
         confirmText="Ja, stoppen"
         cancelText="Verder opnemen"
         variant="default"
+      />
+
+      <ConfirmDialog
+        isOpen={draftToDelete !== null}
+        onClose={() => setDraftToDelete(null)}
+        onConfirm={() => void handleDeleteDraft()}
+        title="Concept verwijderen?"
+        message="Deze conceptopname verdwijnt van dit apparaat."
+        confirmText="Verwijder concept"
+        cancelText="Bewaar concept"
+        variant="danger"
       />
 
       {/* Lock warning dialog */}

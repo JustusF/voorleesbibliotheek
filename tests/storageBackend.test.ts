@@ -9,6 +9,12 @@ describe('getAudioFileInfo', () => {
     expect(result.contentType).toBe('audio/mp4')
   })
 
+  it('keeps assembled WAV drafts as WAV files', () => {
+    const blob = new Blob(['data'], { type: 'audio/wav' })
+    const result = getAudioFileInfo(blob)
+    expect(result).toEqual({ extension: '.wav', contentType: 'audio/wav' })
+  })
+
   it('detects audio/m4a blobs', () => {
     const blob = new Blob(['data'], { type: 'audio/m4a' })
     const result = getAudioFileInfo(blob)

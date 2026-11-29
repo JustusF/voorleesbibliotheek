@@ -22,6 +22,11 @@ interface AudioPlayerProps {
   onChapterSelect?: (chapter: Chapter) => void
   onRecordingSelect?: (recording: Recording, reader: User) => void
   onRefreshRecordings?: () => Promise<boolean>
+  nextGap?: {
+    missingChapterNumber: number
+    nextPlayableChapterNumber?: number
+    onGoToNextPlayable?: () => void
+  }
   availableRecordings?: Array<{ recording: Recording; reader: User }>
 }
 
@@ -40,6 +45,7 @@ export function AudioPlayer({
   onChapterSelect,
   onRecordingSelect,
   onRefreshRecordings,
+  nextGap,
   availableRecordings,
 }: AudioPlayerProps) {
   const audioRef = useRef<HTMLAudioElement>(null)
@@ -56,6 +62,7 @@ export function AudioPlayer({
   const [duration, setDuration] = useState(recording.duration_seconds || 0)
   const [showChapterList, setShowChapterList] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
+  const [showSleepTimerOptions, setShowSleepTimerOptions] = useState(false)
   const lastSaveRef = useRef(0)
   const lastSavedProgressRef = useRef<string | null>(null)
   const lastDisplayUpdateRef = useRef(0)
@@ -81,6 +88,7 @@ export function AudioPlayer({
   const [sleepTimer, setSleepTimer] = useState<SleepTimerOption>(null)
   const [sleepTimeRemaining, setSleepTimeRemaining] = useState<number | null>(null)
   const sleepTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const sleepDeadlineRef = useRef<number | null>(null)
 
   // Auto-play next chapter countdown
   const [autoPlayCountdown, setAutoPlayCountdown] = useState<number | null>(null)
@@ -136,6 +144,14 @@ export function AudioPlayer({
     playAfterLoadRef.current = false
     setAutoPlayCountdown(null)
   }, [])
+
+  const chooseSleepTimer = (option: SleepTimerOption) => {
+    // A listener can set “after this chapter” while the next-chapter countdown
+    // is visible. That choice has to win over the already queued transition.
+    if (option === 'end_of_chapter') cancelAutoPlay()
+    setSleepTimer(option)
+    setShowSleepTimerOptions(false)
+  }
 
   // Start auto-play countdown (5 seconds)
   const startAutoPlayCountdown = useCallback((onNextFn: () => void) => {
@@ -285,37 +301,49 @@ export function AudioPlayer({
     }
 
     if (sleepTimer === null) {
+      sleepDeadlineRef.current = null
       setSleepTimeRemaining(null)
       return
     }
 
     if (sleepTimer === 'end_of_chapter') {
+      sleepDeadlineRef.current = null
       setSleepTimeRemaining(null)
       return
     }
 
-    // Minutes-based timer
-    setSleepTimeRemaining(sleepTimer * 60)
-    sleepTimerRef.current = setInterval(() => {
-      setSleepTimeRemaining(prev => {
-        if (prev === null || prev <= 1) {
-          // Timer expired - pause playback
-          if (audioRef.current) {
-            audioRef.current.pause()
-            setIsPlaying(false)
-          }
-          setSleepTimer(null)
-          if (sleepTimerRef.current) clearInterval(sleepTimerRef.current)
-          return null
-        }
-        return prev - 1
-      })
-    }, 1000)
+    // Calculate from a deadline so a backgrounded tab cannot turn a five
+    // minute timer into a much longer one when the browser throttles intervals.
+    const deadline = Date.now() + sleepTimer * 60_000
+    sleepDeadlineRef.current = deadline
+    const tick = () => {
+      const activeDeadline = sleepDeadlineRef.current
+      if (activeDeadline === null) return
+      const secondsLeft = Math.max(0, Math.ceil((activeDeadline - Date.now()) / 1000))
+      setSleepTimeRemaining(secondsLeft || null)
+      if (secondsLeft > 0) return
+
+      if (sleepTimerRef.current) {
+        clearInterval(sleepTimerRef.current)
+        sleepTimerRef.current = null
+      }
+      audioRef.current?.pause()
+      setIsPlaying(false)
+      cancelAutoPlay()
+      setSleepTimer(null)
+    }
+    tick()
+    sleepTimerRef.current = setInterval(tick, 1_000)
+    const catchUpAfterBackground = () => {
+      if (!document.hidden) tick()
+    }
+    document.addEventListener('visibilitychange', catchUpAfterBackground)
 
     return () => {
       if (sleepTimerRef.current) clearInterval(sleepTimerRef.current)
+      document.removeEventListener('visibilitychange', catchUpAfterBackground)
     }
-  }, [sleepTimer])
+  }, [sleepTimer, cancelAutoPlay])
 
   useEffect(() => {
     const audio = audioRef.current
@@ -385,6 +413,7 @@ export function AudioPlayer({
       saveProgress(total, total)
       // If sleep timer is "end of chapter", don't auto-play next
       if (sleepTimer === 'end_of_chapter') {
+        cancelAutoPlay()
         setSleepTimer(null)
         if (chimeEnabled) playChapterChime()
         return
@@ -470,6 +499,7 @@ export function AudioPlayer({
     duration,
     chimeEnabled,
     onNext,
+    cancelAutoPlay,
     startAutoPlayCountdown,
   ])
 
@@ -695,30 +725,6 @@ export function AudioPlayer({
             </div>
           )}
 
-          {/* Sleep timer indicator */}
-          {sleepTimer !== null && (
-            <div className="flex items-center justify-center gap-2 mb-3">
-              <span className="text-xs text-cocoa-light bg-lavender/30 px-3 py-1 rounded-full flex items-center gap-1.5">
-                <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-                </svg>
-                {sleepTimer === 'end_of_chapter'
-                  ? 'Stopt na dit hoofdstuk'
-                  : sleepTimeRemaining !== null
-                    ? `Slaaptimer: ${formatSleepRemaining(sleepTimeRemaining)}`
-                    : ''
-                }
-                <button
-                  onClick={() => setSleepTimer(null)}
-                  className="ml-1 hover:text-cocoa"
-                  aria-label="Slaaptimer annuleren"
-                >
-                  ×
-                </button>
-              </span>
-            </div>
-          )}
-
           {/* Autoplay blocked - show tap to play (iOS Safari) */}
           {autoplayBlocked && !isPlaying && !hasError && !isLoading && (
             <motion.div
@@ -736,6 +742,19 @@ export function AudioPlayer({
                 Tik om af te spelen
               </button>
             </motion.div>
+          )}
+
+          {nextGap && (
+            <div role="status" className="mb-4 rounded-2xl bg-honey-light/50 px-4 py-3 text-left">
+              <p className="font-semibold text-cocoa">Hoofdstuk {nextGap.missingChapterNumber} is nog niet voorgelezen</p>
+              {nextGap.nextPlayableChapterNumber && nextGap.onGoToNextPlayable ? (
+                <Button variant="secondary" size="sm" onClick={nextGap.onGoToNextPlayable} className="mt-2">
+                  Ga naar hoofdstuk {nextGap.nextPlayableChapterNumber}
+                </Button>
+              ) : (
+                <p className="mt-1 text-sm text-cocoa-light">Er zijn nog geen latere hoofdstukken voorgelezen.</p>
+              )}
+            </div>
           )}
 
           {/* Progress bar */}
@@ -858,6 +877,83 @@ export function AudioPlayer({
             </button>
           </div>
 
+          {/* Sleep timer lives beside the playback controls, rather than in a
+              separate settings screen. The two primary choices fit on a 320px
+              phone and the remaining minute choices stay one tap away. */}
+          <div className="mb-3 rounded-2xl bg-lavender/25 p-2 sm:max-w-md sm:mx-auto">
+            <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+              <button
+                type="button"
+                onClick={() => setShowSleepTimerOptions(open => !open)}
+                aria-expanded={showSleepTimerOptions}
+                aria-controls="sleep-timer-options"
+                className="min-h-11 px-2 sm:px-3 rounded-xl text-left text-sm font-semibold text-cocoa hover:bg-white/70 transition-colors"
+              >
+                <span className="flex items-center gap-1.5">
+                  <svg className="hidden w-4 h-4 shrink-0 sm:block sm:w-5 sm:h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
+                  </svg>
+                  <span className="whitespace-normal break-words leading-tight">
+                    {sleepTimer === null
+                      ? 'Slaaptimer'
+                      : sleepTimer === 'end_of_chapter'
+                        ? 'Stopt na dit hoofdstuk'
+                        : `Slaaptimer ${sleepTimeRemaining === null ? `${sleepTimer} min` : formatSleepRemaining(sleepTimeRemaining)}`}
+                  </span>
+                </span>
+              </button>
+              {sleepTimer === 'end_of_chapter' ? (
+                <button
+                  type="button"
+                  onClick={() => chooseSleepTimer(null)}
+                  className="min-h-11 max-w-36 px-2 rounded-xl bg-white text-center text-sm font-semibold leading-tight text-cocoa shadow-soft hover:bg-cream transition-colors"
+                >
+                  Annuleren
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => chooseSleepTimer('end_of_chapter')}
+                  className="min-h-11 max-w-36 px-2 rounded-xl bg-white text-center text-sm font-semibold leading-tight text-cocoa shadow-soft hover:bg-cream transition-colors"
+                >
+                  Stop na dit hoofdstuk
+                </button>
+              )}
+            </div>
+            <AnimatePresence initial={false}>
+              {showSleepTimerOptions && (
+                <motion.div
+                  id="sleep-timer-options"
+                  initial={{ opacity: 0, height: 0 }}
+                  animate={{ opacity: 1, height: 'auto' }}
+                  exit={{ opacity: 0, height: 0 }}
+                  className="grid grid-cols-3 gap-2 overflow-hidden pt-2"
+                >
+                  {([
+                    { value: 5, label: '5 min' },
+                    { value: 10, label: '10 min' },
+                    { value: 15, label: '15 min' },
+                    { value: 30, label: '30 min' },
+                    { value: null, label: 'Uit' },
+                  ]).map(option => (
+                    <button
+                      type="button"
+                      key={String(option.value)}
+                      onClick={() => chooseSleepTimer(option.value as SleepTimerOption)}
+                      className={`min-h-11 rounded-xl text-sm font-semibold transition-colors ${
+                        sleepTimer === option.value
+                          ? 'bg-lavender text-ink'
+                          : 'bg-white/70 text-cocoa hover:bg-white'
+                      }`}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+
           {/* Auto-play countdown overlay */}
           {autoPlayCountdown !== null && (
             <motion.div
@@ -959,35 +1055,6 @@ export function AudioPlayer({
                     </button>
                   </div>
 
-                  {/* Sleep timer */}
-                  <div>
-                    <h4 className="text-sm font-medium text-cocoa mb-3">Slaaptimer</h4>
-                    <div className="grid grid-cols-3 gap-2">
-                      {([
-                        { value: 5, label: '5 min' },
-                        { value: 10, label: '10 min' },
-                        { value: 15, label: '15 min' },
-                        { value: 30, label: '30 min' },
-                        { value: 'end_of_chapter' as const, label: 'Einde hoofdstuk' },
-                        { value: null, label: 'Uit' },
-                      ]).map(option => (
-                        <button
-                          key={String(option.value)}
-                          onClick={() => {
-                            setSleepTimer(option.value as SleepTimerOption)
-                            if (option.value !== null) setShowSettings(false)
-                          }}
-                          className={`py-2.5 rounded-xl text-sm font-medium transition-colors ${
-                            sleepTimer === option.value
-                              ? 'bg-lavender text-ink'
-                              : 'bg-cream-dark text-cocoa hover:bg-honey-light'
-                          }`}
-                        >
-                          {option.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
                 </div>
               </motion.div>
             )}

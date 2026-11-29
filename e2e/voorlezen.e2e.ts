@@ -142,14 +142,14 @@ test('upload mislukt: de voorlezer ziet het, houdt de opname en kan opnieuw opsl
   await record(page, 5)
   await page.getByRole('button', { name: 'Opslaan' }).click()
 
-  await expect(page.getByText('Opslaan mislukt')).toBeVisible({ timeout: 20_000 })
+  await expect(page.getByText('Versturen mislukt. Je opname is als concept op dit apparaat bewaard.')).toBeVisible({ timeout: 20_000 })
   await expect(page.getByRole('heading', { name: /Bedankt/ })).toHaveCount(0)
   let state = await backend.state()
   expect(state.tables.recordings.filter((r) => r.chapter_id === ids.kikker3), 'geen halve opname in de database').toHaveLength(0)
   expect(state.tables.recordings.some((r) => String(r.audio_url).startsWith('data:')), 'geen audio als tekst in de database').toBe(false)
 
-  // De storing is voorbij: dezelfde opname alsnog opslaan
-  await page.getByRole('button', { name: 'Opslaan' }).click()
+  // De storing is voorbij: dezelfde opname alsnog versturen
+  await page.getByRole('button', { name: 'Alsnog versturen' }).click()
   await expect(page.getByRole('heading', { name: 'Bedankt Tantanne!' })).toBeVisible({ timeout: 20_000 })
   state = await backend.state()
   const [row] = state.tables.recordings.filter((r) => r.chapter_id === ids.kikker3)
@@ -165,10 +165,10 @@ test('database hapert na de upload: de opname komt toch bij de familie aan', asy
   // Of de app probeert het zelf opnieuw, of de voorlezer krijgt een foutmelding
   // en slaat nog eens op. "Gelukt" zeggen terwijl niemand het kan horen mag niet.
   const thanks = page.getByRole('heading', { name: 'Bedankt Tantanne!' })
-  const failed = page.getByText('Opslaan mislukt')
+  const failed = page.getByText('Versturen mislukt. Je opname is als concept op dit apparaat bewaard.')
   await expect(thanks.or(failed)).toBeVisible({ timeout: 30_000 })
   if (await failed.isVisible()) {
-    await page.getByRole('button', { name: 'Opslaan' }).click()
+    await page.getByRole('button', { name: 'Alsnog versturen' }).click()
     await expect(thanks).toBeVisible({ timeout: 20_000 })
   }
   expect(await recordingsOf(ids.kikker3), 'opname staat in de database').toHaveLength(1)

@@ -6,7 +6,7 @@ import { AudioPlayer } from '../components/AudioPlayer'
 import { getBooks, getUsers, addUser, getBookWithChapters, getChapterWithRecordings, getChapterProgress, getProgress, getRecordings, getChapters, getBooksAsync, getUsersAsync, setActiveListener, getActiveListener, migrateGlobalProgress, refreshChapterRecordings } from '../lib/storage'
 import type { ChapterProgress } from '../lib/storage'
 import { useRealtimeSync } from '../hooks/useRealtimeSync'
-import { chapterIdFromSearch, resolvePlayableChapter } from '../lib/resume'
+import { chapterIdFromSearch, getNextChapterStep, resolvePlayableChapter } from '../lib/resume'
 import { useInAppBack } from '../hooks/useInAppBack'
 import type { Book, User, Chapter, Recording } from '../types'
 
@@ -17,6 +17,17 @@ interface SelectedState {
   reader?: User
   chapter?: Chapter
   recording?: Recording
+}
+
+interface PlayableChapterSelection {
+  chapter: Chapter
+  recording: Recording
+  reader: User
+}
+
+interface ChapterGap {
+  missingChapterNumber: number
+  nextPlayable?: PlayableChapterSelection
 }
 
 const containerVariants = {
@@ -349,66 +360,51 @@ export function ListenPage() {
     }
   }
 
-  // Get chapters with recordings for navigation
-  const getPlayableChapters = () => {
-    if (!bookWithChapters) return []
-    return bookWithChapters.chapters.filter(chapter => {
-      const chapterData = getChapterWithRecordings(chapter.id)
-      return chapterData && chapterData.recordings.length > 0
-    })
+  const getPlayableSelection = (chapter: Chapter): PlayableChapterSelection | null => {
+    const recording = getChapterWithRecordings(chapter.id)?.recordings[0]
+    if (!recording) return null
+    const reader = users.find(user => user.id === recording.reader_id)
+    return reader ? { chapter, recording, reader } : null
+  }
+
+  // Automatic advance respects the chapter sequence. Going back is an
+  // explicit action and returns to the previous playable chapter.
+  const getChapterNavigation = () => {
+    if (!selected.chapter || !bookWithChapters) return { previous: null, next: null, gap: null as ChapterGap | null }
+    const currentNumber = selected.chapter.chapter_number
+    const earlier = bookWithChapters.chapters.filter(chapter => chapter.chapter_number < currentNumber)
+      .sort((a, b) => b.chapter_number - a.chapter_number)
+    let previous: PlayableChapterSelection | null = null
+    for (const chapter of earlier) {
+      previous = getPlayableSelection(chapter)
+      if (previous) break
+    }
+    const nextStep = getNextChapterStep(selected.chapter)
+    if (nextStep.kind === 'playable') return { previous, next: nextStep.playable, gap: null as ChapterGap | null }
+    if (nextStep.kind === 'gap') return { previous, next: null, gap: { missingChapterNumber: nextStep.missingChapterNumber, nextPlayable: nextStep.nextPlayable } }
+    return { previous, next: null, gap: null as ChapterGap | null }
+  }
+
+  const openPlayableSelection = (next: PlayableChapterSelection) => {
+    setSelected(current => ({ ...current, ...next }))
   }
 
   const handleNextChapter = () => {
-    if (!selected.chapter || !selected.book) return
-    const playableChapters = getPlayableChapters()
-    const currentIndex = playableChapters.findIndex(c => c.id === selected.chapter?.id)
-    if (currentIndex === -1 || currentIndex >= playableChapters.length - 1) return
-    const nextChapter = playableChapters[currentIndex + 1]
-    const chapterData = getChapterWithRecordings(nextChapter.id)
-    if (chapterData && chapterData.recordings.length > 0) {
-      const recording = chapterData.recordings[0]
-      const reader = users.find(u => u.id === recording.reader_id)
-      if (reader) {
-        setSelected({
-          ...selected,
-          chapter: nextChapter,
-          recording,
-          reader,
-        })
-      }
-    }
+    const { next } = getChapterNavigation()
+    if (next) openPlayableSelection(next)
   }
 
   const handlePreviousChapter = () => {
-    if (!selected.chapter || !selected.book) return
-    const playableChapters = getPlayableChapters()
-    const currentIndex = playableChapters.findIndex(c => c.id === selected.chapter?.id)
-    if (currentIndex <= 0) return
-    const prevChapter = playableChapters[currentIndex - 1]
-    const chapterData = getChapterWithRecordings(prevChapter.id)
-    if (chapterData && chapterData.recordings.length > 0) {
-      const recording = chapterData.recordings[0]
-      const reader = users.find(u => u.id === recording.reader_id)
-      if (reader) {
-        setSelected({
-          ...selected,
-          chapter: prevChapter,
-          recording,
-          reader,
-        })
-      }
-    }
+    const { previous } = getChapterNavigation()
+    if (previous) openPlayableSelection(previous)
   }
 
   // Check if next/previous navigation is possible
   const canNavigate = () => {
-    if (!selected.chapter) return { canNext: false, canPrevious: false }
-    const playableChapters = getPlayableChapters()
-    const currentIndex = playableChapters.findIndex(c => c.id === selected.chapter?.id)
-    if (currentIndex === -1) return { canNext: false, canPrevious: false }
+    const { next, previous } = getChapterNavigation()
     return {
-      canNext: currentIndex < playableChapters.length - 1,
-      canPrevious: currentIndex > 0,
+      canNext: Boolean(next),
+      canPrevious: Boolean(previous),
     }
   }
 
@@ -1040,6 +1036,7 @@ export function ListenPage() {
 
       {/* Audio Player Modal */}
       {viewMode === 'player' && selected.recording && selected.chapter && selected.book && selected.reader && (() => {
+        const navigation = getChapterNavigation()
         const { canNext, canPrevious } = canNavigate()
         // Build available recordings for the current chapter
         const chapterData = getChapterWithRecordings(selected.chapter.id)
@@ -1060,6 +1057,13 @@ export function ListenPage() {
             onClose={handleClosePlayer}
             onNext={canNext ? handleNextChapter : undefined}
             onPrevious={canPrevious ? handlePreviousChapter : undefined}
+            nextGap={navigation.gap ? {
+              missingChapterNumber: navigation.gap.missingChapterNumber,
+              nextPlayableChapterNumber: navigation.gap.nextPlayable?.chapter.chapter_number,
+              onGoToNextPlayable: navigation.gap.nextPlayable
+                ? () => openPlayableSelection(navigation.gap!.nextPlayable!)
+                : undefined,
+            } : undefined}
             onChapterSelect={handleChapterSelect}
             availableRecordings={availableRecordings}
             onRecordingSelect={handleRecordingSelect}

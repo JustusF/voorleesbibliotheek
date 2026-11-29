@@ -1,6 +1,7 @@
 import {
   getBooks,
   getChapters,
+  getChaptersForBook,
   getChapterWithRecordings,
   getProgress,
   getRecordingsForReader,
@@ -16,11 +17,46 @@ export interface PlayableChapter {
   reader: User
 }
 
-export interface ResumeItem extends PlayableChapter {
+export interface ResumePlayableItem extends PlayableChapter {
+  kind: 'playable'
   /** Seconds already listened; 0 when this is the next, not yet started chapter */
   currentTime: number
   /** True when the previous chapter was finished and this is the one after it */
   isNextChapter: boolean
+}
+
+export interface ResumeGapItem {
+  kind: 'gap'
+  book: Book
+  finishedChapter: Chapter
+  missingChapterNumber: number
+  nextPlayable?: PlayableChapter
+}
+
+export type ResumeItem = ResumePlayableItem | ResumeGapItem
+
+export type NextChapterStep =
+  | { kind: 'end' }
+  | { kind: 'playable'; playable: PlayableChapter }
+  | { kind: 'gap'; missingChapterNumber: number; nextPlayable?: PlayableChapter }
+
+/**
+ * Find the next step in a book without silently jumping over an absent
+ * chapter. This is shared by the player and the home-screen resume card.
+ */
+export function getNextChapterStep(current: Chapter): NextChapterStep {
+  const later = getChaptersForBook(current.book_id)
+    .filter(chapter => chapter.chapter_number > current.chapter_number)
+  if (later.length === 0) return { kind: 'end' }
+
+  const expectedChapterNumber = current.chapter_number + 1
+  for (const chapter of later) {
+    const playable = resolvePlayableChapter(chapter.id)
+    if (!playable) continue
+    if (chapter.chapter_number === expectedChapterNumber) return { kind: 'playable', playable }
+    return { kind: 'gap', missingChapterNumber: expectedChapterNumber, nextPlayable: playable }
+  }
+  return { kind: 'gap', missingChapterNumber: expectedChapterNumber }
 }
 
 /** Resolve a chapter to something the player can start, or null if there is no recording. */
@@ -56,21 +92,20 @@ export function getResumeItem(listenerId: string): ResumeItem | null {
 
   if (!progress.completed) {
     const playable = resolvePlayableChapter(chapterId, progress.recordingId)
-    return playable ? { ...playable, currentTime: progress.currentTime, isNextChapter: false } : null
+    return playable ? { ...playable, kind: 'playable', currentTime: progress.currentTime, isNextChapter: false } : null
   }
 
   const finished = getChapters().find(c => c.id === chapterId)
   if (!finished) return null
 
-  const later = getChapters()
-    .filter(c => c.book_id === finished.book_id && c.chapter_number > finished.chapter_number)
-    .sort((a, b) => a.chapter_number - b.chapter_number)
+  const next = getNextChapterStep(finished)
+  if (next.kind === 'end') return null
+  if (next.kind === 'playable') return { ...next.playable, kind: 'playable', currentTime: 0, isNextChapter: true }
 
-  for (const chapter of later) {
-    const playable = resolvePlayableChapter(chapter.id)
-    if (playable) return { ...playable, currentTime: 0, isNextChapter: true }
-  }
-  return null
+  const book = getBooks().find(item => item.id === finished.book_id)
+  return book
+    ? { kind: 'gap', book, finishedChapter: finished, missingChapterNumber: next.missingChapterNumber, nextPlayable: next.nextPlayable }
+    : null
 }
 
 /** The book a reader recorded for most recently, so they can carry on with it. */

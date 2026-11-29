@@ -56,7 +56,7 @@ export default defineConfig({
     },
     {
       name: 'safari',
-      testMatch: /luisteren\.e2e\.ts/,
+      testMatch: /(?:luisteren|luistervolgorde|slaaptimer)\.e2e\.ts/,
       use: { browserName: 'webkit', viewport: { width: 390, height: 844 } },
     },
   ],

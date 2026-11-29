@@ -8,7 +8,31 @@ import type { ResumeItem } from '../lib/resume'
 import type { User } from '../types'
 
 // One tap back into the story: the chapter this child was in, or the next one.
-function ResumeCard({ item, listener, onPlay }: { item: ResumeItem; listener: User; onPlay: () => void }) {
+function ResumeCard({ item, listener, onPlay, onBrowse }: { item: ResumeItem; listener: User; onPlay: () => void; onBrowse: () => void }) {
+  if (item.kind === 'gap') {
+    const nextNumber = item.nextPlayable?.chapter.chapter_number
+    return (
+      <motion.div
+        initial={{ opacity: 0, y: 20 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ delay: 0.6 }}
+        className="w-full max-w-md mx-auto mb-6 p-5 bg-white rounded-[28px] shadow-lifted text-left"
+      >
+        <p className="text-sm text-cocoa-light">Je bent klaar met hoofdstuk {item.finishedChapter.chapter_number}, {listener.name}</p>
+        <h2 className="font-display text-xl text-cocoa mt-1">Hoofdstuk {item.missingChapterNumber} is nog niet voorgelezen</h2>
+        {nextNumber ? (
+          <Button variant="primary" size="sm" onClick={onPlay} className="mt-4">
+            Ga naar hoofdstuk {nextNumber}
+          </Button>
+        ) : (
+          <Button variant="secondary" size="sm" onClick={onBrowse} className="mt-4">
+            Bekijk hoofdstukken
+          </Button>
+        )}
+      </motion.div>
+    )
+  }
+
   return (
     <motion.button
       initial={{ opacity: 0, y: 20 }}
@@ -98,7 +122,9 @@ export function HomePage() {
     return item && listener ? { item, listener } : null
   })
   const playResume = () => {
-    if (resume) navigate('/luisteren', { state: { resumeChapterId: resume.item.chapter.id } })
+    if (!resume) return
+    const chapter = resume.item.kind === 'gap' ? resume.item.nextPlayable?.chapter : resume.item.chapter
+    if (chapter) navigate('/luisteren', { state: { resumeChapterId: chapter.id } })
   }
 
   return (
@@ -143,7 +169,7 @@ export function HomePage() {
         </div>
 
         {resume && (
-          <ResumeCard item={resume.item} listener={resume.listener} onPlay={playResume} />
+          <ResumeCard item={resume.item} listener={resume.listener} onPlay={playResume} onBrowse={() => navigate('/luisteren')} />
         )}
 
         {/* Buttons with staggered animation */}

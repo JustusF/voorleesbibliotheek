@@ -12,6 +12,7 @@ import {
 
 interface AudioRecorderProps {
   onRecordingComplete: (blob: Blob, duration: number) => void
+  onSaveForLater?: (blob: Blob, duration: number) => void
   onCancel: () => void
   /** True zodra er iets is ingesproken dat nog niet is opgeslagen */
   onBusyChange?: (busy: boolean) => void
@@ -19,11 +20,12 @@ interface AudioRecorderProps {
   readerId?: string
   /** Skip the question and load the cut-off recording of this chapter straight away */
   recoverOnMount?: boolean
+  draftDurationSeconds?: number
 }
 
 type RecordingState = 'idle' | 'requesting_permission' | 'permission_denied' | 'recording' | 'paused' | 'recorded' | 'playing'
 
-export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, chapterId, readerId, recoverOnMount = false }: AudioRecorderProps) {
+export function AudioRecorder({ onRecordingComplete, onSaveForLater, onCancel, onBusyChange, chapterId, readerId, recoverOnMount = false, draftDurationSeconds = 0 }: AudioRecorderProps) {
   const [state, setState] = useState<RecordingState>('idle')
   const busy = state === 'recording' || state === 'paused' || state === 'recorded' || state === 'playing'
   useEffect(() => {
@@ -429,6 +431,10 @@ export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, cha
     }
   }, [duration, onRecordingComplete])
 
+  const saveForLater = useCallback(() => {
+    if (blobRef.current) onSaveForLater?.(blobRef.current, duration)
+  }, [duration, onSaveForLater])
+
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60)
     const secs = seconds % 60
@@ -499,6 +505,12 @@ export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, cha
           {(state === 'recorded' || state === 'playing') && 'Beluister je opname hieronder'}
         </p>
       </div>
+
+      {draftDurationSeconds > 0 && state !== 'recording' && state !== 'paused' && (
+        <div className="mb-5 px-4 py-3 bg-sky-light rounded-xl text-center text-sm text-cocoa">
+          Er staat al {formatTime(draftDurationSeconds)} als concept klaar. Deze opname wordt eraan toegevoegd.
+        </div>
+      )}
 
       {/* Long-recording warning */}
       {(state === 'recording' || state === 'paused') && duration >= WARNING_DURATION && (
@@ -625,7 +637,7 @@ export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, cha
       </div>
 
       {/* Action buttons */}
-      <div className="flex gap-4 justify-center">
+      <div className="flex flex-wrap gap-3 justify-center">
         {(state === 'idle' || state === 'permission_denied') && (
           <Button variant="ghost" onClick={() => void cancelRecording()}>
             Annuleren
@@ -666,6 +678,11 @@ export function AudioRecorder({ onRecordingComplete, onCancel, onBusyChange, cha
               </svg>
               Opslaan
             </Button>
+            {onSaveForLater && (
+              <Button variant="secondary" onClick={saveForLater}>
+                Bewaar voor later
+              </Button>
+            )}
           </>
         )}
       </div>

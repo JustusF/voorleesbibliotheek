@@ -12,6 +12,9 @@ import { R2StorageBackend, isR2Configured } from './backends/r2Storage'
  */
 export function getAudioFileInfo(blob: Blob): { extension: string; contentType: string } {
   const type = (blob.type || '').toLowerCase()
+  if (type.includes('wav')) {
+    return { extension: '.wav', contentType: 'audio/wav' }
+  }
   if (type.includes('mp4') || type.includes('m4a') || type.includes('aac') || type.includes('mp4a')) {
     return { extension: '.mp4', contentType: 'audio/mp4' }
   }
@@ -26,9 +29,11 @@ export function getExtensionFromUrl(audioUrl: string): string {
   try {
     const path = new URL(audioUrl).pathname
     if (path.endsWith('.mp4')) return '.mp4'
+    if (path.endsWith('.wav')) return '.wav'
   } catch {
     // Not a valid URL, check raw string
     if (audioUrl.includes('.mp4')) return '.mp4'
+    if (audioUrl.includes('.wav')) return '.wav'
   }
   return '.webm'
 }
