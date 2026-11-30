@@ -16,7 +16,7 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['icon-192.svg', 'icon-512.svg', 'icon-maskable-512.svg'],
+      includeAssets: ['manifest.json'],
       manifest: false, // Using manual manifest.json in public/
       workbox: {
         globPatterns: ['**/*.{js,css,html,svg,png,woff,woff2}'],
